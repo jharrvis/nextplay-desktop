@@ -1,0 +1,39 @@
+[package]
+name = "nextplay"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+slint = "1.8"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+webbrowser = "1"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+libloading = "0.8"
+# Kompresi DLL libmpv tertanam (zstd level 19): DLL 123 MB -> ~38,5 MB di exe.
+# Dipakai build.rs (kompres saat build) + src/mpv.rs (dekompres ke cache).
+zstd = "0.14"
+# Login Google (PKCE + loopback): SHA-256 untuk code_challenge,
+# base64url untuk challenge, rand untuk verifier.
+sha2 = "0.10"
+base64 = "0.22"
+rand = "0.8"
+
+# Clipboard sistem (tombol Bagikan di detail film, mockup): hanya Windows —
+# build Linux tidak butuh dependensi clipboard.
+[target.'cfg(windows)'.dependencies]
+arboard = "3"
+
+[build-dependencies]
+# Kompresi DLL di build.rs (host). Bila build.rs tidak bisa memakai zstd,
+# fallback-nya adalah flate2 (sudah ada di cache registry).
+zstd = "0.14"
+
+[profile.release]
+lto = false
+# Ukuran binary aplikasi: optimasi untuk ukuran + buang symbol table.
+# (LTO / codegen-units=1 sengaja TIDAK dipakai — build di VM berbagi
+# dengan RAM ketat; risikonya OOM saat link, manfaatnya kecil.)
+opt-level = "z"
+strip = true

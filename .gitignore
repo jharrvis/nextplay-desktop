@@ -1,0 +1,12 @@
+# Font diunduh terpisah (lihat README "Persiapan clone baru")
+src/assets/fonts/
+# NextPlay Desktop — abaikan artefak build & rahasia
+/target/
+mpv/
+*.exe
+*.zip
+*.7z
+nextplay-api-key.txt
+nextplay-session.json
+nextplay-login-debug.log
+qa/
