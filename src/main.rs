@@ -432,11 +432,16 @@ slint::slint! {
         in property <bool> fullscreen;
         callback toggle-pause();
         callback seek(float);
-        callback close();
+        callback seek-by(float);
         callback toggle-fullscreen();
         in property <bool> has-subtitles: false;
         in property <bool> subtitles-on: true;
         callback toggle-subtitles();
+        // Status scrub slider: saat user drag, knob mengikuti jari
+        // (scrub-value) dan tidak ditarik balik oleh update progress.
+        property <bool> scrubbing: false;
+        property <float> scrub-value: 0;
+        property <int> scrub-ticks: 0;
 
         height: 56px;
         background: #13161C;
@@ -444,9 +449,41 @@ slint::slint! {
         border-color: #1F242D;
 
         HorizontalLayout {
+            // Baris 36 px di tengah bar 56 px. Layout mengisi penuh tinggi
+            // parent bila tingginya tidak disebut (anak stretch ikut 56 px
+            // sementara tombol 36 px menempel di atas) — jadi tinggi
+            // disebut eksplisit 36 px lalu layout di-tengah-kan.
+            height: 36px;
+            y: (parent.height - self.height) / 2;
             padding-left: 16px;
             padding-right: 16px;
             spacing: 12px;
+
+            // Mundur 10 detik
+            Rectangle {
+                width: 36px;
+                height: 36px;
+                border-radius: 18px;
+                background: rw-touch.has-hover ? #282E3B : #1F242D;
+
+                VerticalLayout {
+                    alignment: center;
+                    HorizontalLayout {
+                        alignment: center;
+                        Icon {
+                            source: @image-url("assets/icons/rewind-10.svg");
+                            tint: #FFFFFF;
+                            width: 15px;
+                            height: 15px;
+                        }
+                    }
+                }
+
+                rw-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.seek-by(-10); }
+                }
+            }
 
             // Tombol jeda / lanjut
             Rectangle {
@@ -474,13 +511,54 @@ slint::slint! {
                 }
             }
 
-            // Slider seek (0..1 dari durasi)
-            Slider {
+            // Maju 10 detik
+            Rectangle {
+                width: 36px;
+                height: 36px;
+                border-radius: 18px;
+                background: fw-touch.has-hover ? #282E3B : #1F242D;
+
+                VerticalLayout {
+                    alignment: center;
+                    HorizontalLayout {
+                        alignment: center;
+                        Icon {
+                            source: @image-url("assets/icons/forward-10.svg");
+                            tint: #FFFFFF;
+                            width: 15px;
+                            height: 15px;
+                        }
+                    }
+                }
+
+                fw-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.seek-by(10); }
+                }
+            }
+
+            // Slider seek (0..1 dari durasi). Nilai TIDAK di-bind ke
+            // progress: drag pertama memutus binding Slint (Slider menulis
+            // propertinya sendiri saat drag) sehingga knob membeku — yang
+            // menulis nilai slider adalah drive-timer di bawah, tiap 200 ms
+            // saat tidak scrubbing. Selama drag, knob mengikuti jari
+            // (scrub-value) dan seek hanya sekali saat dilepas (released).
+            slider := Slider {
                 horizontal-stretch: 1;
                 minimum: 0;
                 maximum: 1;
-                value: root.progress;
-                changed(value) => { root.seek(value); }
+                changed(value) => {
+                    if (value > root.progress + 0.0005 || value < root.progress - 0.0005) {
+                        root.scrubbing = true;
+                        root.scrub-value = value;
+                    }
+                }
+                released(value) => {
+                    root.scrub-value = value;
+                    root.scrubbing = true;
+                    root.scrub-ticks = 0;
+                    root.seek(value);
+                }
             }
 
             Text {
@@ -541,30 +619,22 @@ slint::slint! {
                     clicked => { root.toggle-fullscreen(); }
                 }
             }
+        }
 
-            // Tombol tutup pemutar
-            Rectangle {
-                width: 36px;
-                height: 36px;
-                border-radius: 18px;
-                background: close-touch.has-hover ? #282E3B : #1F242D;
-
-                VerticalLayout {
-                    alignment: center;
-                    HorizontalLayout {
-                        alignment: center;
-                        Icon {
-                            source: @image-url("assets/icons/x.svg");
-                            tint: #E5E7EB;
-                            width: 14px;
-                            height: 14px;
-                        }
+        // Menggerakkan knob mengikuti progress (tiap 200 ms) saat tidak
+        // scrubbing; saat scrubbing, menahan posisi scrub sampai progress
+        // menyusul seek (maks ~3 dtk), lalu knob kembali mengikuti progress.
+        drive-timer := Timer {
+            interval: 200ms;
+            running: true;
+            triggered => {
+                if (!root.scrubbing) {
+                    slider.value = root.progress;
+                } else {
+                    root.scrub-ticks += 1;
+                    if ((root.progress > root.scrub-value - 0.002 && root.progress < root.scrub-value + 0.002) || root.scrub-ticks > 15) {
+                        root.scrubbing = false;
                     }
-                }
-
-                close-touch := TouchArea {
-                    mouse-cursor: pointer;
-                    clicked => { root.close(); }
                 }
             }
         }
@@ -2109,7 +2179,7 @@ slint::slint! {
         in property <string> title;
         callback toggle_pause();
         callback seek(float);
-        callback close();
+        callback seek-by(float);
         callback toggle_fullscreen();
         callback toggle_subtitles();
 
@@ -2141,7 +2211,7 @@ slint::slint! {
                 subtitles-on: root.subtitles_on;
                 toggle-pause => { root.toggle_pause(); }
                 seek(value) => { root.seek(value); }
-                close => { root.close(); }
+                seek-by(value) => { root.seek-by(value); }
                 toggle-fullscreen => { root.toggle_fullscreen(); }
                 toggle-subtitles => { root.toggle_subtitles(); }
             }
@@ -2303,7 +2373,7 @@ slint::slint! {
         callback sort-changed(string);
         callback player-toggle-pause();
         callback player-seek(float);
-        callback player-close();
+        callback player-seek-by(float);
         callback player-toggle-fullscreen();
         callback login-requested();
         callback logout-requested();
@@ -2614,42 +2684,6 @@ slint::slint! {
                         }
                     }
 
-                    // Kartu Status Arsitektur Rust Native
-                    Rectangle {
-                        height: 58px;
-                        border-radius: 10px;
-                        background: #181C24;
-                        border-width: 1px;
-                        border-color: #232833;
-
-                        VerticalLayout {
-                            padding: 12px;
-                            spacing: 3px;
-                            HorizontalLayout {
-                                spacing: 6px;
-                                VerticalLayout {
-                                    alignment: center;
-                                    Icon {
-                                        source: @image-url("assets/icons/zap.svg");
-                                        tint: #E5E7EB;
-                                        width: 12px;
-                                        height: 12px;
-                                    }
-                                }
-                                Text {
-                                    text: "Rust Native UI";
-                                    color: #E5E7EB;
-                                    font-size: 11px;
-                                    font-weight: 600;
-                                }
-                            }
-                            Text {
-                                text: "Tanpa WebView • Hemat RAM";
-                                color: #6B7280;
-                                font-size: 10px;
-                            }
-                        }
-                    }
                 }
             }
 
@@ -3832,7 +3866,7 @@ slint::slint! {
                                             subtitles-on: root.player-subtitles-on;
                                             toggle-pause => { root.player-toggle-pause(); }
                                             seek(value) => { root.player-seek(value); }
-                                            close => { root.player-close(); }
+                                            seek-by(value) => { root.player-seek-by(value); }
                                             toggle-fullscreen => { root.player-toggle-fullscreen(); }
                                             toggle-subtitles => { root.player-toggle-subtitles(); }
                                         }
@@ -4677,7 +4711,7 @@ slint::slint! {
                                         title: root.player-title;
                                         toggle_pause => { root.player-toggle-pause(); }
                                         seek(value) => { root.player-seek(value); }
-                                        close => { root.player-close(); }
+                                        seek-by(value) => { root.player-seek-by(value); }
                                         toggle_fullscreen => { root.player-toggle-fullscreen(); }
                                         toggle_subtitles => { root.player-toggle-subtitles(); }
                                     }
@@ -5252,7 +5286,7 @@ slint::slint! {
                         subtitles-on: root.player-subtitles-on;
                         toggle-pause => { root.player-toggle-pause(); }
                         seek(value) => { root.player-seek(value); }
-                        close => { root.player-close(); }
+                        seek-by(value) => { root.player-seek-by(value); }
                         toggle-fullscreen => { root.player-toggle-fullscreen(); }
                         toggle-subtitles => { root.player-toggle-subtitles(); }
                     }
@@ -10626,11 +10660,16 @@ fn main() -> Result<(), slint::PlatformError> {
         }
     });
 
-    // Tutup pemutar (hentikan mpv di latar; bersihkan juga status tonton).
-    let ui_close_handle = ui.as_weak();
-    let state_for_close = Arc::clone(&state);
-    ui.on_player_close(move || {
-        stop_playback(&state_for_close, &ui_close_handle);
+    // Lompat relatif ±detik (tombol mundur/maju 10 detik di PlayerBar).
+    let state_for_seek_by = Arc::clone(&state);
+    ui.on_player_seek_by(move |delta: f32| {
+        let st = state_for_seek_by.lock().unwrap();
+        if let Some(player) = &st.player {
+            let pos = *player.position.lock().unwrap();
+            let dur = *player.duration.lock().unwrap();
+            let target = (pos + delta as f64).clamp(0.0, dur.unwrap_or(f64::MAX));
+            player.seek(target);
+        }
     });
 
     // Fullscreen masuk / keluar.
