@@ -432,11 +432,16 @@ slint::slint! {
         in property <bool> fullscreen;
         callback toggle-pause();
         callback seek(float);
-        callback close();
+        callback seek-by(float);
         callback toggle-fullscreen();
         in property <bool> has-subtitles: false;
         in property <bool> subtitles-on: true;
         callback toggle-subtitles();
+        // Status scrub slider: saat user drag, knob mengikuti jari
+        // (scrub-value) dan tidak ditarik balik oleh update progress.
+        property <bool> scrubbing: false;
+        property <float> scrub-value: 0;
+        property <int> scrub-ticks: 0;
 
         height: 56px;
         background: #13161C;
@@ -444,9 +449,41 @@ slint::slint! {
         border-color: #1F242D;
 
         HorizontalLayout {
+            // Baris 36 px di tengah bar 56 px. Layout mengisi penuh tinggi
+            // parent bila tingginya tidak disebut (anak stretch ikut 56 px
+            // sementara tombol 36 px menempel di atas) — jadi tinggi
+            // disebut eksplisit 36 px lalu layout di-tengah-kan.
+            height: 36px;
+            y: (parent.height - self.height) / 2;
             padding-left: 16px;
             padding-right: 16px;
             spacing: 12px;
+
+            // Mundur 10 detik
+            Rectangle {
+                width: 36px;
+                height: 36px;
+                border-radius: 18px;
+                background: rw-touch.has-hover ? #282E3B : #1F242D;
+
+                VerticalLayout {
+                    alignment: center;
+                    HorizontalLayout {
+                        alignment: center;
+                        Icon {
+                            source: @image-url("assets/icons/rewind-10.svg");
+                            tint: #FFFFFF;
+                            width: 15px;
+                            height: 15px;
+                        }
+                    }
+                }
+
+                rw-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.seek-by(-10); }
+                }
+            }
 
             // Tombol jeda / lanjut
             Rectangle {
@@ -474,13 +511,54 @@ slint::slint! {
                 }
             }
 
-            // Slider seek (0..1 dari durasi)
-            Slider {
+            // Maju 10 detik
+            Rectangle {
+                width: 36px;
+                height: 36px;
+                border-radius: 18px;
+                background: fw-touch.has-hover ? #282E3B : #1F242D;
+
+                VerticalLayout {
+                    alignment: center;
+                    HorizontalLayout {
+                        alignment: center;
+                        Icon {
+                            source: @image-url("assets/icons/forward-10.svg");
+                            tint: #FFFFFF;
+                            width: 15px;
+                            height: 15px;
+                        }
+                    }
+                }
+
+                fw-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.seek-by(10); }
+                }
+            }
+
+            // Slider seek (0..1 dari durasi). Nilai TIDAK di-bind ke
+            // progress: drag pertama memutus binding Slint (Slider menulis
+            // propertinya sendiri saat drag) sehingga knob membeku — yang
+            // menulis nilai slider adalah drive-timer di bawah, tiap 200 ms
+            // saat tidak scrubbing. Selama drag, knob mengikuti jari
+            // (scrub-value) dan seek hanya sekali saat dilepas (released).
+            slider := Slider {
                 horizontal-stretch: 1;
                 minimum: 0;
                 maximum: 1;
-                value: root.progress;
-                changed(value) => { root.seek(value); }
+                changed(value) => {
+                    if (value > root.progress + 0.0005 || value < root.progress - 0.0005) {
+                        root.scrubbing = true;
+                        root.scrub-value = value;
+                    }
+                }
+                released(value) => {
+                    root.scrub-value = value;
+                    root.scrubbing = true;
+                    root.scrub-ticks = 0;
+                    root.seek(value);
+                }
             }
 
             Text {
@@ -541,30 +619,22 @@ slint::slint! {
                     clicked => { root.toggle-fullscreen(); }
                 }
             }
+        }
 
-            // Tombol tutup pemutar
-            Rectangle {
-                width: 36px;
-                height: 36px;
-                border-radius: 18px;
-                background: close-touch.has-hover ? #282E3B : #1F242D;
-
-                VerticalLayout {
-                    alignment: center;
-                    HorizontalLayout {
-                        alignment: center;
-                        Icon {
-                            source: @image-url("assets/icons/x.svg");
-                            tint: #E5E7EB;
-                            width: 14px;
-                            height: 14px;
-                        }
+        // Menggerakkan knob mengikuti progress (tiap 200 ms) saat tidak
+        // scrubbing; saat scrubbing, menahan posisi scrub sampai progress
+        // menyusul seek (maks ~3 dtk), lalu knob kembali mengikuti progress.
+        drive-timer := Timer {
+            interval: 200ms;
+            running: true;
+            triggered => {
+                if (!root.scrubbing) {
+                    slider.value = root.progress;
+                } else {
+                    root.scrub-ticks += 1;
+                    if ((root.progress > root.scrub-value - 0.002 && root.progress < root.scrub-value + 0.002) || root.scrub-ticks > 15) {
+                        root.scrubbing = false;
                     }
-                }
-
-                close-touch := TouchArea {
-                    mouse-cursor: pointer;
-                    clicked => { root.close(); }
                 }
             }
         }
@@ -2109,7 +2179,7 @@ slint::slint! {
         in property <string> title;
         callback toggle_pause();
         callback seek(float);
-        callback close();
+        callback seek-by(float);
         callback toggle_fullscreen();
         callback toggle_subtitles();
 
@@ -2141,7 +2211,7 @@ slint::slint! {
                 subtitles-on: root.subtitles_on;
                 toggle-pause => { root.toggle_pause(); }
                 seek(value) => { root.seek(value); }
-                close => { root.close(); }
+                seek-by(value) => { root.seek-by(value); }
                 toggle-fullscreen => { root.toggle_fullscreen(); }
                 toggle-subtitles => { root.toggle_subtitles(); }
             }
@@ -2303,7 +2373,7 @@ slint::slint! {
         callback sort-changed(string);
         callback player-toggle-pause();
         callback player-seek(float);
-        callback player-close();
+        callback player-seek-by(float);
         callback player-toggle-fullscreen();
         callback login-requested();
         callback logout-requested();
@@ -2624,42 +2694,6 @@ slint::slint! {
                         }
                     }
 
-                    // Kartu Status Arsitektur Rust Native
-                    Rectangle {
-                        height: 58px;
-                        border-radius: 10px;
-                        background: #181C24;
-                        border-width: 1px;
-                        border-color: #232833;
-
-                        VerticalLayout {
-                            padding: 12px;
-                            spacing: 3px;
-                            HorizontalLayout {
-                                spacing: 6px;
-                                VerticalLayout {
-                                    alignment: center;
-                                    Icon {
-                                        source: @image-url("assets/icons/zap.svg");
-                                        tint: #E5E7EB;
-                                        width: 12px;
-                                        height: 12px;
-                                    }
-                                }
-                                Text {
-                                    text: "Rust Native UI";
-                                    color: #E5E7EB;
-                                    font-size: 11px;
-                                    font-weight: 600;
-                                }
-                            }
-                            Text {
-                                text: "Tanpa WebView • Hemat RAM";
-                                color: #6B7280;
-                                font-size: 10px;
-                            }
-                        }
-                    }
                 }
             }
 
@@ -3842,7 +3876,7 @@ slint::slint! {
                                             subtitles-on: root.player-subtitles-on;
                                             toggle-pause => { root.player-toggle-pause(); }
                                             seek(value) => { root.player-seek(value); }
-                                            close => { root.player-close(); }
+                                            seek-by(value) => { root.player-seek-by(value); }
                                             toggle-fullscreen => { root.player-toggle-fullscreen(); }
                                             toggle-subtitles => { root.player-toggle-subtitles(); }
                                         }
@@ -4687,7 +4721,7 @@ slint::slint! {
                                         title: root.player-title;
                                         toggle_pause => { root.player-toggle-pause(); }
                                         seek(value) => { root.player-seek(value); }
-                                        close => { root.player-close(); }
+                                        seek-by(value) => { root.player-seek-by(value); }
                                         toggle_fullscreen => { root.player-toggle-fullscreen(); }
                                         toggle_subtitles => { root.player-toggle-subtitles(); }
                                     }
@@ -5262,7 +5296,7 @@ slint::slint! {
                         subtitles-on: root.player-subtitles-on;
                         toggle-pause => { root.player-toggle-pause(); }
                         seek(value) => { root.player-seek(value); }
-                        close => { root.player-close(); }
+                        seek-by(value) => { root.player-seek-by(value); }
                         toggle-fullscreen => { root.player-toggle-fullscreen(); }
                         toggle-subtitles => { root.player-toggle-subtitles(); }
                     }
@@ -7082,6 +7116,77 @@ fn spawn_play(
     });
 }
 
+/// Hasil percobaan unduh DLL libmpv (exe kecil).
+enum MpvDownload {
+    /// Bukan build exe kecil / konstanta unduhan kosong — tidak dicoba.
+    NotApplicable,
+    /// DLL kini tersedia di cache (baru diunduh + terverifikasi, atau
+    /// sudah ada dari sesi sebelumnya).
+    Ready,
+    /// Unduhan gagal; String adalah pesan Indonesia untuk ditampilkan.
+    Failed(String),
+    /// Pengguna menutup pemutar saat mengunduh — pemanggil diam saja.
+    Cancelled,
+}
+
+/// Coba unduh DLL libmpv untuk exe kecil (tanpa blob tertanam).
+/// Menampilkan progres di status pemutar ("Mengunduh pemutar… x%") dan
+/// memakai `play_inflight` sebagai pembatalan (tutup panel = batal).
+fn try_download_mpv(
+    ui_weak: &slint::Weak<AppWindow>,
+    state: &Arc<Mutex<AppState>>,
+) -> MpvDownload {
+    if crate::EMBEDDED_MPV_LEN != 0 {
+        return MpvDownload::NotApplicable; // Exe tunggal: DLL tertanam.
+    }
+    if crate::MPV_DOWNLOAD_FNV == 0 || crate::MPV_DOWNLOAD_LEN == 0 {
+        return MpvDownload::NotApplicable;
+    }
+    // Sudah ada di cache (mis. sesi sebelumnya sudah mengunduh)?
+    if mpv::downloaded_dll_path().is_some() {
+        return MpvDownload::Ready;
+    }
+    // Batal bila pemutar sudah ditutup sebelum unduhan mulai.
+    if !state.lock().unwrap().play_inflight {
+        return MpvDownload::Cancelled;
+    }
+    let ui_weak_prog = ui_weak.clone();
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(ui) = ui_weak_prog.upgrade() {
+            ui.set_player_loading(true);
+            ui.set_player_status("Mengunduh pemutar… 0%".into());
+        }
+    });
+    let state_cancel = Arc::clone(state);
+    match mpv::download_dll_zst(
+        crate::MPV_DOWNLOAD_URL,
+        crate::MPV_DOWNLOAD_FNV,
+        crate::MPV_DOWNLOAD_LEN,
+        &|downloaded, total| {
+            let text = match total {
+                Some(t) if t > 0 => {
+                    format!("Mengunduh pemutar… {}%", downloaded * 100 / t)
+                }
+                _ => format!(
+                    "Mengunduh pemutar… {:.1} MB",
+                    downloaded as f64 / 1_048_576.0
+                ),
+            };
+            let ui_weak2 = ui_weak.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(ui) = ui_weak2.upgrade() {
+                    ui.set_player_status(text.into());
+                }
+            });
+        },
+        &|| !state_cancel.lock().unwrap().play_inflight,
+    ) {
+        Ok(_) => MpvDownload::Ready,
+        Err(mpv::DownloadError::Cancelled) => MpvDownload::Cancelled,
+        Err(mpv::DownloadError::Failed(err)) => MpvDownload::Failed(err),
+    }
+}
+
 /// Mulai pemutar video tertanam (libmpv render API -> Slint Image).
 /// `start_pos` = posisi lanjutkan (detik, 0 = dari awal); `subtitle_url`
 /// dimuat bila ada; `watch_mode` menentukan penanganan bila mpv hilang.
@@ -7114,34 +7219,68 @@ fn start_embedded_player(
             },
         }
     };
+    // Bila libmpv tidak ditemukan dan ini build exe kecil (tanpa DLL
+    // tertanam): coba unduh DLL sekali saat pertama memutar, lalu coba
+    // muat lagi. Unduhan gagal -> lanjut ke penanganan error di bawah
+    // (panel / browser) dengan pesan unduhan; dibatalkan (panel ditutup
+    // saat mengunduh) -> diam saja.
+    let mut download_err: Option<String> = None;
+    let api = match api {
+        Some(api) => Some(api),
+        None => match try_download_mpv(&ui_weak, &state) {
+            MpvDownload::Ready => {
+                let mut st = state.lock().unwrap();
+                match mpv::MpvApi::load() {
+                    Ok(api) => {
+                        st.mpv_api = Some(Arc::clone(&api));
+                        Some(api)
+                    }
+                    Err(_) => None,
+                }
+            }
+            MpvDownload::Failed(err) => {
+                download_err = Some(err);
+                None
+            }
+            MpvDownload::Cancelled => return,
+            MpvDownload::NotApplicable => None,
+        },
+    };
     let api = match api {
         Some(api) => api,
         None => {
             finish_play(&state);
             state.lock().unwrap().playing = None;
+            // Pesan error: unduhan gagal -> pesan unduhan + ajakan coba
+            // lagi; bila tidak, pesan lama (mpv tidak ditemukan).
+            let (err_detail, err_banner, err_browser) = match download_err {
+                Some(err) => (
+                    format!("{err} — tekan Putar lagi untuk mencoba mengunduh."),
+                    format!(
+                        "{err} — tekan Putar lagi untuk mencoba, atau buka di browser lewat tombol di bawah."
+                    ),
+                    format!("{err} — dibuka di browser."),
+                ),
+                None => (
+                    "Pemutar video (mpv) tidak ditemukan — DLL tertanam maupun folder mpv/ tidak bisa dimuat."
+                        .to_string(),
+                    "Pemutar video (mpv) tidak ditemukan — buka di browser lewat tombol di bawah."
+                        .to_string(),
+                    "Pemutar video (mpv) tidak ditemukan — dibuka di browser.".to_string(),
+                ),
+            };
             if watch_mode {
                 let ui_weak2 = ui_weak.clone();
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(ui) = ui_weak2.upgrade() {
                         ui.set_player_loading(false);
-                        ui.set_player_error(
-                            "Pemutar video (mpv) tidak ditemukan — DLL tertanam maupun folder mpv/ tidak bisa dimuat.".into(),
-                        );
+                        ui.set_player_error(err_detail.into());
                         ui.set_player_status("Gagal memutar di aplikasi.".into());
-                        ui.set_status_banner(
-                            "Pemutar video (mpv) tidak ditemukan — buka di browser lewat tombol di bawah."
-                                .into(),
-                        );
+                        ui.set_status_banner(err_banner.into());
                     }
                 });
             } else {
-                open_in_browser(
-                    &ui_weak,
-                    &state,
-                    item_id,
-                    episode,
-                    "Pemutar video (mpv) tidak ditemukan — dibuka di browser.",
-                );
+                open_in_browser(&ui_weak, &state, item_id, episode, &err_browser);
             }
             return;
         }
@@ -10652,11 +10791,16 @@ fn main() -> Result<(), slint::PlatformError> {
         }
     });
 
-    // Tutup pemutar (hentikan mpv di latar; bersihkan juga status tonton).
-    let ui_close_handle = ui.as_weak();
-    let state_for_close = Arc::clone(&state);
-    ui.on_player_close(move || {
-        stop_playback(&state_for_close, &ui_close_handle);
+    // Lompat relatif ±detik (tombol mundur/maju 10 detik di PlayerBar).
+    let state_for_seek_by = Arc::clone(&state);
+    ui.on_player_seek_by(move |delta: f32| {
+        let st = state_for_seek_by.lock().unwrap();
+        if let Some(player) = &st.player {
+            let pos = *player.position.lock().unwrap();
+            let dur = *player.duration.lock().unwrap();
+            let target = (pos + delta as f64).clamp(0.0, dur.unwrap_or(f64::MAX));
+            player.seek(target);
+        }
     });
 
     // Fullscreen masuk / keluar.

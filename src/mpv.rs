@@ -26,14 +26,19 @@ use std::time::{Duration, Instant};
 // DLL tertanam (exe tunggal, Windows) — lihat build.rs.
 // ============================================================================
 // libmpv TIDAK bisa di-static-link (mpv/ffmpeg adalah library dinamis),
-// jadi DLL ditanam ke dalam exe dalam bentuk TERKOMPRES (zstd level 19,
-// dibuat build.rs di OUT_DIR/libmpv-2.dll.zst — 123 MB -> ~38,5 MB),
-// lalu DIDEKOMPRES saat runtime ke cache per-pengguna
-// (%TEMP%/NextPlay/mpv-<hash>/libmpv-2.dll) bila belum ada atau hash-nya
-// berbeda, dan dimuat dari sana. Dekompresi streaming langsung ke file
-// (tidak menahan 123 MB di RAM); hasil diverifikasi panjang + hash FNV-1a
-// sebelum dipakai. Folder mpv/ di samping exe tetap dikenali sebagai
-// fallback (mis. DLL diperbarui tanpa rebuild).
+// jadi ada dua varian distribusi (lihat build.rs + README):
+//   - Exe tunggal: DLL ditanam ke dalam exe dalam bentuk TERKOMPRES
+//     (zstd level 19, dibuat build.rs di OUT_DIR/libmpv-2.dll.zst —
+//     123 MB -> ~38,5 MB), lalu DIDEKOMPRES saat runtime ke cache
+//     per-pengguna bila belum ada atau hash-nya berbeda.
+//   - Exe kecil: tanpa DLL tertanam; DLL diunduh sekali saat pertama
+//     memutar (download_dll_zst, dari URL publik di build.rs) lalu
+//     disimpan di cache yang sama.
+// Cache per-pengguna: %LOCALAPPDATA%\NextPlay\mpv-<hash>\libmpv-2.dll
+// (fallback %TEMP% bila LOCALAPPDATA tidak ada). Dekompresi streaming
+// langsung ke file (tidak menahan 123 MB di RAM); hasil diverifikasi
+// panjang + hash FNV-1a sebelum dipakai. Folder mpv/ di samping exe
+// tetap dikenali sebagai fallback (mis. DLL diperbarui tanpa rebuild).
 // Di luar Windows tidak ada byte tertanam yang dipakai saat runtime —
 // blob tetap disertakan agar unit test bisa memverifikasi dekompresi
 // (binary Linux uji saja, bukan deliverable).
@@ -54,6 +59,58 @@ pub fn fnv1a(data: &[u8]) -> u64 {
     hash
 }
 
+/// Direktori cache DLL per-pengguna (Windows): %LOCALAPPDATA%\NextPlay\mpv-<hash>,
+/// fallback %TEMP% bila LOCALAPPDATA tidak ada. Di luar Windows: temp_dir.
+/// Satu lokasi dipakai jalur ekstrak-tertanam dan jalur unduhan, supaya DLL
+/// yang sudah diekstrak/diunduh dipakai ulang tanpa ekstrak/unduh lagi.
+/// Alasan LOCALAPPDATA: pembersih temp Windows bisa menghapus cache dan
+/// memaksa unduh ulang 38,5 MB; LOCALAPPDATA tidak dibersihkan otomatis.
+pub fn dll_cache_dir(fnv: u64) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            if !local.is_empty() {
+                return PathBuf::from(local)
+                    .join("NextPlay")
+                    .join(format!("mpv-{fnv:016x}"));
+            }
+        }
+    }
+    std::env::temp_dir()
+        .join("NextPlay")
+        .join(format!("mpv-{fnv:016x}"))
+}
+
+/// Cek file DLL di `path`: panjang + hash FNV-1a harus cocok.
+pub fn verify_dll_file(path: &Path, fnv: u64, len: u64) -> bool {
+    if len == 0 {
+        return false;
+    }
+    std::fs::read(path)
+        .map(|b| b.len() as u64 == len && fnv1a(&b) == fnv)
+        .unwrap_or(false)
+}
+
+/// Path DLL di cache bila sudah ada dan terverifikasi, None bila belum.
+pub fn cached_dll_path(fnv: u64, len: u64) -> Option<PathBuf> {
+    if fnv == 0 || len == 0 {
+        return None;
+    }
+    let path = dll_cache_dir(fnv).join("libmpv-2.dll");
+    if verify_dll_file(&path, fnv, len) {
+        Some(path)
+    } else {
+        None
+    }
+}
+
+/// Path DLL hasil unduhan di cache (bila sudah terunduh + terverifikasi).
+/// Hanya bermakna bila build menanam konstanta unduhan (exe kecil).
+#[allow(dead_code)] // Dipakai jalur Windows + unit test.
+pub fn downloaded_dll_path() -> Option<PathBuf> {
+    cached_dll_path(crate::MPV_DOWNLOAD_FNV, crate::MPV_DOWNLOAD_LEN)
+}
+
 /// Pastikan file di `dir/libmpv-2.dll` berisi tepat `bytes` (panjang +
 /// hash cocok); bila belum ada / berbeda, tulis ulang. Mengembalikan path
 /// bila file akhir terverifikasi, None bila tidak bisa ditulis/diverifikasi.
@@ -63,10 +120,7 @@ pub fn ensure_extracted(bytes: &[u8], fnv: u64, len: u64, dir: &Path) -> Option<
         return None;
     }
     let path = dir.join("libmpv-2.dll");
-    let current_ok = std::fs::read(&path)
-        .map(|b| b.len() as u64 == len && fnv1a(&b) == fnv)
-        .unwrap_or(false);
-    if current_ok {
+    if verify_dll_file(&path, fnv, len) {
         return Some(path);
     }
     if std::fs::create_dir_all(dir).is_err() {
@@ -75,10 +129,7 @@ pub fn ensure_extracted(bytes: &[u8], fnv: u64, len: u64, dir: &Path) -> Option<
     if std::fs::write(&path, bytes).is_err() {
         return None;
     }
-    let ok = std::fs::read(&path)
-        .map(|b| b.len() as u64 == len && fnv1a(&b) == fnv)
-        .unwrap_or(false);
-    if ok {
+    if verify_dll_file(&path, fnv, len) {
         Some(path)
     } else {
         let _ = std::fs::remove_file(&path);
@@ -103,10 +154,7 @@ pub fn ensure_extracted_zstd(
         return None;
     }
     let path = dir.join("libmpv-2.dll");
-    let current_ok = std::fs::read(&path)
-        .map(|b| b.len() as u64 == len && fnv1a(&b) == fnv)
-        .unwrap_or(false);
-    if current_ok {
+    if verify_dll_file(&path, fnv, len) {
         return Some(path);
     }
     if std::fs::create_dir_all(dir).is_err() {
@@ -129,10 +177,7 @@ pub fn ensure_extracted_zstd(
         return None;
     }
     drop(writer);
-    let ok = std::fs::read(&tmp_path)
-        .map(|b| b.len() as u64 == len && fnv1a(&b) == fnv)
-        .unwrap_or(false);
-    if !ok {
+    if !verify_dll_file(&tmp_path, fnv, len) {
         let _ = std::fs::remove_file(&tmp_path);
         return None;
     }
@@ -143,20 +188,194 @@ pub fn ensure_extracted_zstd(
     Some(path)
 }
 
+/// Dekompres file .zst di `zst_path` ke `dir/libmpv-2.dll` dan verifikasi
+/// (panjang + hash FNV-1a). Dipakai jalur unduhan setelah file .zst
+/// selesai diunduh; juga bisa diuji tanpa jaringan. File .zst dibiarkan
+/// apa adanya oleh fungsi ini (pemanggil yang menghapusnya).
+#[allow(dead_code)] // Dipakai jalur unduhan + unit test.
+pub fn extract_zst_file(zst_path: &Path, fnv: u64, len: u64, dir: &Path) -> Option<PathBuf> {
+    let bytes = std::fs::read(zst_path).ok()?;
+    ensure_extracted_zstd(&bytes, fnv, len, dir)
+}
+
+/// Hasil unduhan .zst yang berhasil diverifikasi.
+// Field dibaca oleh unit test (bukan oleh pemanggil produksi).
+#[allow(dead_code)]
+pub struct DownloadOutcome {
+    /// Path DLL terverifikasi di cache.
+    pub path: PathBuf,
+    /// Byte .zst yang diunduh pada panggilan ini (0 bila pakai cache).
+    pub downloaded_bytes: u64,
+}
+
+/// Kegagalan unduhan DLL. `Cancelled` dibedakan supaya pemanggil bisa
+/// diam saja (pengguna menutup pemutar saat mengunduh), bukan menampilkan
+/// error.
+#[derive(Debug)]
+pub enum DownloadError {
+    Cancelled,
+    Failed(String),
+}
+
+/// Client HTTP khusus unduhan DLL (timeout total 10 menit — timeout
+/// 15 dtk `api_client()` terlalu pendek untuk unduhan 38,5 MB).
+/// Proxy sistem (env HTTP_PROXY / HTTPS_PROXY) dipakai otomatis oleh
+/// reqwest. Bila `SSL_CERT_FILE` disetel (VM ini / jaringan korporat
+/// dengan proxy TLS-intercept), CA tambahan dari file itu ikut
+/// dipercaya — perilaku standar curl/Python. Di Windows user variabel
+/// ini umumnya tidak ada sehingga tidak berpengaruh.
+fn download_client() -> Result<reqwest::blocking::Client, String> {
+    let mut builder = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(600))
+        .user_agent("NextPlay-Desktop/1.0");
+    if let Ok(ca_path) = std::env::var("SSL_CERT_FILE") {
+        if let Ok(pem) = std::fs::read(&ca_path) {
+            if let Ok(certs) = reqwest::Certificate::from_pem_bundle(&pem) {
+                for cert in certs {
+                    builder = builder.add_root_certificate(cert);
+                }
+            }
+        }
+    }
+    builder
+        .build()
+        .map_err(|e| format!("gagal membuat HTTP client: {e}"))
+}
+
+/// Unduh .zst libmpv dari `url`, dekompres + verifikasi (panjang + hash
+/// FNV-1a) ke direktori cache `dll_cache_dir(fnv)`, dan kembalikan DLL
+/// terverifikasi.
+///
+/// - Cache yang sudah valid dipakai ulang tanpa mengunduh.
+/// - Unduhan ditulis streaming ke file `.zst.tmp` (bukan ke RAM), dengan
+///   callback progres `on_progress(downloaded, total)` per chunk;
+///   `is_cancelled` diperiksa tiap chunk.
+/// - File `.zst` hasil unduhan dihapus setelah dekompres (atau bila gagal).
+/// - Gagal (jaringan / HTTP / tidak lengkap / hash tidak cocok /
+///   dibatalkan) -> Err, tanpa panic dan tanpa file setengah jadi di cache.
+///
+/// Client memakai timeout total 10 menit — timeout 15 dtk `api_client()`
+/// terlalu pendek untuk unduhan 38,5 MB. Proxy sistem (env HTTP_PROXY /
+/// HTTPS_PROXY) dipakai otomatis oleh reqwest.
+#[allow(dead_code)] // Dipakai jalur Windows (exe kecil) + unit test.
+pub fn download_dll_zst(
+    url: &str,
+    fnv: u64,
+    len: u64,
+    on_progress: &dyn Fn(u64, Option<u64>),
+    is_cancelled: &dyn Fn() -> bool,
+) -> Result<DownloadOutcome, DownloadError> {
+    if fnv == 0 || len == 0 || url.is_empty() {
+        return Err(DownloadError::Failed(
+            "unduhan pemutar tidak tersedia untuk build ini".to_string(),
+        ));
+    }
+    // Cache valid -> pakai ulang, tanpa jaringan.
+    if let Some(p) = cached_dll_path(fnv, len) {
+        return Ok(DownloadOutcome {
+            path: p,
+            downloaded_bytes: 0,
+        });
+    }
+    let dir = dll_cache_dir(fnv);
+    if std::fs::create_dir_all(&dir).is_err() {
+        return Err(DownloadError::Failed(
+            "tidak bisa membuat folder cache pemutar".to_string(),
+        ));
+    }
+    let client = download_client().map_err(DownloadError::Failed)?;
+    let mut resp = client
+        .get(url)
+        .send()
+        .map_err(|e| DownloadError::Failed(format!("tidak bisa mengunduh pemutar: {e}")))?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(DownloadError::Failed(format!(
+            "unduhan pemutar gagal (HTTP {status})"
+        )));
+    }
+    let total = resp.content_length();
+    let zst_tmp = dir.join("libmpv-2.dll.zst.tmp");
+    let mut out = match std::fs::File::create(&zst_tmp) {
+        Ok(f) => f,
+        Err(_) => {
+            return Err(DownloadError::Failed(
+                "tidak bisa menulis file unduhan".to_string(),
+            ))
+        }
+    };
+    // Baca streaming per 64 KB (blocking::Response implements Read):
+    // progres per chunk, pembatalan diperiksa tiap chunk.
+    use std::io::Read;
+    let mut buf = [0u8; 64 * 1024];
+    let mut downloaded: u64 = 0;
+    loop {
+        if is_cancelled() {
+            drop(out);
+            let _ = std::fs::remove_file(&zst_tmp);
+            return Err(DownloadError::Cancelled);
+        }
+        match resp.read(&mut buf) {
+            Ok(0) => break, // EOF: unduhan selesai.
+            Ok(n) => {
+                use std::io::Write;
+                downloaded += n as u64;
+                if out.write_all(&buf[..n]).is_err() {
+                    drop(out);
+                    let _ = std::fs::remove_file(&zst_tmp);
+                    return Err(DownloadError::Failed(
+                        "tidak bisa menulis file unduhan".to_string(),
+                    ));
+                }
+                on_progress(downloaded, total);
+            }
+            Err(e) => {
+                drop(out);
+                let _ = std::fs::remove_file(&zst_tmp);
+                return Err(DownloadError::Failed(format!(
+                    "unduhan pemutar terputus: {e}"
+                )));
+            }
+        }
+    }
+    drop(out);
+    // Bila server memberi Content-Length, ukuran harus cocok.
+    if let Some(t) = total {
+        if downloaded != t {
+            let _ = std::fs::remove_file(&zst_tmp);
+            return Err(DownloadError::Failed(
+                "unduhan pemutar tidak lengkap".to_string(),
+            ));
+        }
+    }
+    // Dekompres + verifikasi lewat jalur yang sama dengan blob tertanam.
+    let path = match extract_zst_file(&zst_tmp, fnv, len, &dir) {
+        Some(p) => p,
+        None => {
+            let _ = std::fs::remove_file(&zst_tmp);
+            return Err(DownloadError::Failed(
+                "verifikasi pemutar gagal (hash tidak cocok)".to_string(),
+            ));
+        }
+    };
+    let _ = std::fs::remove_file(&zst_tmp);
+    Ok(DownloadOutcome {
+        path,
+        downloaded_bytes: downloaded,
+    })
+}
+
 /// Path DLL hasil ekstrak dari binary (Windows saja).
 #[cfg(windows)]
 fn embedded_dll_path() -> Option<PathBuf> {
     if crate::EMBEDDED_MPV_LEN == 0 || crate::EMBEDDED_MPV_FNV == 0 {
         return None;
     }
-    let dir = std::env::temp_dir()
-        .join("NextPlay")
-        .join(format!("mpv-{:016x}", crate::EMBEDDED_MPV_FNV));
     ensure_extracted_zstd(
         EMBEDDED_DLL_ZSTD,
         crate::EMBEDDED_MPV_FNV,
         crate::EMBEDDED_MPV_LEN,
-        &dir,
+        &dll_cache_dir(crate::EMBEDDED_MPV_FNV),
     )
 }
 
@@ -244,14 +463,18 @@ pub struct MpvApi {
 
 impl MpvApi {
     /// Muat libmpv. Urutan kandidat (Windows): DLL hasil ekstrak dari
-    /// binary tertanam dulu, lalu mpv/libmpv-2.dll di samping exe, lalu
-    /// nama sistem. Di luar Windows: folder mpv/ di samping exe, lalu
-    /// nama sistem (libmpv.so.*).
+    /// binary tertanam dulu, lalu DLL hasil unduhan di cache, lalu
+    /// mpv/libmpv-2.dll di samping exe, lalu nama sistem. Di luar
+    /// Windows: DLL hasil unduhan di cache, folder mpv/ di samping exe,
+    /// lalu nama sistem (libmpv.so.*).
     pub fn load() -> Result<Arc<MpvApi>, String> {
         let mut candidates: Vec<PathBuf> = Vec::new();
         #[cfg(windows)]
         if let Some(extracted) = embedded_dll_path() {
             candidates.push(extracted);
+        }
+        if let Some(downloaded) = downloaded_dll_path() {
+            candidates.push(downloaded);
         }
         if let Ok(exe) = std::env::current_exe() {
             if let Some(dir) = exe.parent() {
@@ -928,6 +1151,14 @@ mod tests {
         // panjangnya cocok dengan konstanta build.rs. Ini menguji jalur
         // produksi persis (minus dlopen — DLL Windows tidak bisa
         // dimuat di Linux).
+        //
+        // Build TANPA DLL tertanam (exe kecil): blob kosong — tes ini
+        // dilewati; jalur unduhan diuji terpisah (lihat
+        // download_real_zst_* yang di-ignore + QA headless).
+        if EMBEDDED_DLL_ZSTD.is_empty() || crate::EMBEDDED_MPV_LEN == 0 {
+            eprintln!("zstd_embedded_blob: dilewati (build tanpa DLL tertanam)");
+            return;
+        }
         use std::time::Instant;
         assert!(!EMBEDDED_DLL_ZSTD.is_empty(), "blob zstd tertanam kosong");
         assert!(crate::EMBEDDED_MPV_LEN > 0, "panjang DLL 0");
@@ -993,5 +1224,139 @@ mod tests {
         assert_eq!(format_time(3661.0), "1:01:01");
         assert_eq!(format_time_range(65.0, Some(120.0)), "01:05 / 02:00");
         assert_eq!(format_time_range(0.0, None), "00:00 / --:--");
+    }
+
+    fn unique_test_dir(prefix: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "nextplay-test-{prefix}-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
+    #[test]
+    fn verify_dll_file_accepts_good_and_rejects_bad() {
+        let dir = unique_test_dir("verify");
+        let _ = std::fs::create_dir_all(&dir);
+        let bytes = b"DLL-PALSU-UNTUK-UJI-VERIFIKASI";
+        let hash = fnv1a(bytes);
+        let len = bytes.len() as u64;
+        let path = dir.join("libmpv-2.dll");
+        std::fs::write(&path, bytes).unwrap();
+        assert!(verify_dll_file(&path, hash, len));
+        // Isi rusak -> ditolak.
+        std::fs::write(&path, b"RUSAK").unwrap();
+        assert!(!verify_dll_file(&path, hash, len));
+        // Panjang salah -> ditolak.
+        std::fs::write(&path, bytes).unwrap();
+        assert!(!verify_dll_file(&path, hash, len + 1));
+        // Hash salah -> ditolak.
+        assert!(!verify_dll_file(&path, hash ^ 1, len));
+        // File tidak ada -> ditolak; panjang 0 -> ditolak.
+        assert!(!verify_dll_file(&dir.join("tidak-ada.dll"), hash, len));
+        assert!(!verify_dll_file(&path, hash, 0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dll_cache_dir_has_hash_suffix() {
+        let dir = dll_cache_dir(0xd14b86e931341798);
+        assert!(dir.ends_with("mpv-d14b86e931341798"));
+        assert!(dir.to_string_lossy().contains("NextPlay"));
+        // Hash 0 tetap membentuk nama folder yang valid.
+        assert!(dll_cache_dir(0).ends_with("mpv-0000000000000000"));
+    }
+
+    #[test]
+    fn cached_dll_path_round_trip() {
+        let bytes = b"DLL-CACHE-UJI";
+        let len = bytes.len() as u64;
+        let hash = fnv1a(bytes);
+        let dir = dll_cache_dir(hash);
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("libmpv-2.dll");
+        assert!(cached_dll_path(hash, len).is_none());
+        std::fs::write(&path, bytes).unwrap();
+        assert_eq!(cached_dll_path(hash, len), Some(path.clone()));
+        // Isi rusak -> cache dianggap kosong.
+        std::fs::write(&path, b"RUSAK").unwrap();
+        assert!(cached_dll_path(hash, len).is_none());
+        // Konstanta kosong -> tidak ada cache.
+        assert!(cached_dll_path(0, 0).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_zst_file_round_trip_without_network() {
+        // Paruh pasca-unduhan (dekompres file .zst + verifikasi) diuji
+        // tanpa jaringan: buat .zst lokal, ekstrak, periksa isinya.
+        let dir = unique_test_dir("zstfile");
+        let _ = std::fs::create_dir_all(&dir);
+        let payload = b"DLL-PALSU-DARI-FILE-ZST-".repeat(200);
+        let hash = fnv1a(&payload);
+        let len = payload.len() as u64;
+        let compressed = zstd::bulk::compress(&payload, 19).expect("kompres");
+        let zst_path = dir.join("libmpv-2.dll.zst");
+        std::fs::write(&zst_path, &compressed).unwrap();
+        let out_dir = dir.join("cache");
+        let p = extract_zst_file(&zst_path, hash, len, &out_dir).expect("ekstrak");
+        assert_eq!(std::fs::read(&p).unwrap(), payload);
+        // Hash salah -> ekstraksi gagal dan tidak ada file hasil.
+        let out_dir2 = dir.join("cache-salah-hash");
+        assert!(extract_zst_file(&zst_path, hash ^ 1, len, &out_dir2).is_none());
+        assert!(!out_dir2.join("libmpv-2.dll").exists());
+        // File .zst rusak -> gagal (pakai cache kosong yang baru, supaya
+        // tidak tertolong oleh DLL valid dari ekstraksi sebelumnya).
+        std::fs::write(&zst_path, b"bukan-zstd").unwrap();
+        let out_dir3 = dir.join("cache-rusak");
+        assert!(extract_zst_file(&zst_path, hash, len, &out_dir3).is_none());
+        assert!(!out_dir3.join("libmpv-2.dll").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Unduhan .zst ASLI dari URL publik (R2) — butuh jaringan + proxy
+    /// bila di VM. Dijalankan eksplisit: `cargo test --release
+    /// download_real_zst -- --ignored`. Membuktikan ujung-ke-ujung:
+    /// GET 200 -> streaming -> dekompres -> hash cocok dengan konstanta
+    /// build.rs. Bukan bagian dari `cargo test` biasa (lambat, ~38 MB).
+    #[test]
+    #[ignore]
+    fn download_real_zst_from_r2() {
+        // Bersihkan cache dulu supaya panggilan pertama benar-benar
+        // mengunduh (tes idempotent); bersihkan lagi di akhir.
+        let cache_dir = dll_cache_dir(crate::MPV_DOWNLOAD_FNV);
+        let _ = std::fs::remove_dir_all(&cache_dir);
+        let outcome = download_dll_zst(
+            crate::MPV_DOWNLOAD_URL,
+            crate::MPV_DOWNLOAD_FNV,
+            crate::MPV_DOWNLOAD_LEN,
+            &|downloaded, total| {
+                if let Some(t) = total {
+                    eprintln!("unduh {downloaded}/{t}");
+                }
+            },
+            &|| false,
+        )
+        .expect("unduhan .zst asli");
+        assert_eq!(outcome.downloaded_bytes, 38_460_608);
+        let bytes = std::fs::read(&outcome.path).unwrap();
+        assert_eq!(bytes.len() as u64, crate::MPV_DOWNLOAD_LEN);
+        assert_eq!(fnv1a(&bytes), crate::MPV_DOWNLOAD_FNV);
+        // File .zst sementara harus sudah dibersihkan.
+        assert!(!cache_dir.join("libmpv-2.dll.zst.tmp").exists());
+        // Panggilan kedua memakai cache tanpa mengunduh.
+        let again = download_dll_zst(
+            crate::MPV_DOWNLOAD_URL,
+            crate::MPV_DOWNLOAD_FNV,
+            crate::MPV_DOWNLOAD_LEN,
+            &|_, _| {},
+            &|| false,
+        )
+        .expect("pakai ulang cache");
+        assert_eq!(again.downloaded_bytes, 0);
+        assert_eq!(again.path, outcome.path);
+        let _ = std::fs::remove_dir_all(&cache_dir);
     }
 }
