@@ -14,11 +14,21 @@
 //   3. DLL terkompres (zstd level 19) ditulis ke OUT_DIR/libmpv-2.dll.zst
 //      dan ditanam ke binary lewat `include_bytes!` di src/mpv.rs — BUKAN
 //      DLL mentah. Ukuran terukur (2026-12-06): DLL 123.031.552 byte
-//      (strip tidak membantu — sudah stripped) -> zstd -19 = 38.508.881
+//      (strip tidak membantu — sudah stripped) -> zstd -19 = 38.460.608
 //      byte (31,3%), dekompres ~0,5 dtk; gzip -9 = 47.733.742, xz -9 =
 //      33.967.076 (lebih kecil tapi tanpa crate Rust offline yang aman
 //      untuk target Windows). Level 22/--ultra tidak memberi hasil
-//      lebih kecil pada file ini (hasil identik 38.508.881 byte).
+//      lebih kecil pada file ini (hasil identik 38.460.608 byte).
+//
+//   4. Konstanta unduhan DLL (exe kecil): URL publik file .zst yang
+//      SAMA (dibuat dari DLL yang sama) + hash/panjang DLL yang
+//      diharapkan. Bila DLL ada saat build, nilainya dihitung dari file
+//      itu; bila tidak ada, dipakai nilai terverifikasi di bawah —
+//      file .zst di URL itu terverifikasi 2026-12-09: 38.460.608 byte,
+//      SHA-256 9902b9fb1b71b9f062936fd43c3622f82743e9a3e07b46cd494a92ab299d8373,
+//      dekompres -> DLL 123.031.552 byte, FNV-1a 0xd14b86e931341798.
+//      JANGAN menebak angka ini — bila DLL di-host berubah, ukur ulang
+//      dan perbarui ketiga nilai sekaligus (URL + FNV + panjang).
 //
 // build.rs TIDAK PERNAH mencetak nilai key (atau potongannya) ke stdout.
 // Bila file key tidak ada / kosong saat build, konstanta tertanam kosong
@@ -31,6 +41,13 @@ use std::path::{Path, PathBuf};
 /// Dipakai juga oleh `deobfuscate_key` di src/main.rs — kedua sisi HARUS
 /// sama; unit test `embedded_test_vector_round_trips` menangkap bila drift.
 const KEYSTREAM: &[u8] = b"NextPlayDesktopObfuscation2026";
+
+/// URL publik file .zst DLL + hash/panjang DLL yang diharapkan, untuk
+/// build TANPA mpv/libmpv-2.dll (exe kecil — lihat komentar di atas).
+const MPV_DOWNLOAD_URL: &str =
+    "https://pub-f60d397782494b2daf5adc841d1c40f3.r2.dev/libmpv-2.dll.zst";
+const MPV_DOWNLOAD_FNV: u64 = 0xd14b86e931341798;
+const MPV_DOWNLOAD_LEN: u64 = 123031552;
 
 fn obfuscate(data: &[u8]) -> Vec<u8> {
     data.iter()
@@ -88,9 +105,11 @@ fn main() {
     let test_obf = obfuscate(b"NEXTPLAY-TEST-VECTOR");
 
     // 2. Hash + panjang DLL (0 bila file tidak ada — mis. build non-Windows
-    //    tanpa DLL di repo; ekstraksi runtime akan dilewati).
+    //    tanpa DLL di repo; ekstraksi runtime akan dilewati). Bila file
+    //    tidak ada, konstanta unduhan memakai nilai terverifikasi
+    //    MPV_DOWNLOAD_* di atas (exe kecil mengunduh DLL yang sama).
     let dll_path = manifest.join("mpv").join("libmpv-2.dll");
-    let (dll_fnv, dll_len, dll_zstd_len) = match fs::read(&dll_path) {
+    let (dll_fnv, dll_len, dll_zstd_len, dl_fnv, dl_len) = match fs::read(&dll_path) {
         Ok(bytes) => {
             let fnv = fnv1a(&bytes);
             let len = bytes.len() as u64;
@@ -111,12 +130,12 @@ fn main() {
                 "build.rs: libmpv-2.dll {} byte -> zstd level 19 = {} byte",
                 len, zstd_len
             );
-            (fnv, len, zstd_len)
+            (fnv, len, zstd_len, fnv, len)
         }
         Err(_) => {
             let out_dir = std::env::var("OUT_DIR").unwrap();
             fs::write(Path::new(&out_dir).join("libmpv-2.dll.zst"), b"").unwrap();
-            (0u64, 0u64, 0u64)
+            (0u64, 0u64, 0u64, MPV_DOWNLOAD_FNV, MPV_DOWNLOAD_LEN)
         }
     };
 
@@ -128,12 +147,18 @@ fn main() {
          pub const EMBEDDED_KEY_TEST_VECTOR_PLAIN: &[u8] = b\"NEXTPLAY-TEST-VECTOR\";\n\
          pub const EMBEDDED_MPV_FNV: u64 = {};\n\
          pub const EMBEDDED_MPV_LEN: u64 = {};\n\
-         pub const EMBEDDED_MPV_ZSTD_LEN: u64 = {};\n",
+         pub const EMBEDDED_MPV_ZSTD_LEN: u64 = {};\n\
+         pub const MPV_DOWNLOAD_URL: &str = \"{}\";\n\
+         pub const MPV_DOWNLOAD_FNV: u64 = {};\n\
+         pub const MPV_DOWNLOAD_LEN: u64 = {};\n",
         rust_array(&key_obf),
         rust_array(&test_obf),
         dll_fnv,
         dll_len,
         dll_zstd_len,
+        MPV_DOWNLOAD_URL,
+        dl_fnv,
+        dl_len,
     );
     let out_dir = std::env::var("OUT_DIR").unwrap();
     fs::write(Path::new(&out_dir).join("embedded.rs"), out).unwrap();
