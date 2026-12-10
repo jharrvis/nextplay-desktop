@@ -2415,9 +2415,19 @@ slint::slint! {
         // bukan per ketikan (sebelumnya tiap ketikan = 1 thread + 1
         // client + 1 request API). Navigasi kategori tetap langsung
         // karena memanggil filter-changed tanpa lewat timer ini.
+        // PENTING: satu tembakan (one-shot). Slint default
+        // `running: true`, jadi tanpa `running: false` di sini
+        // `triggered` menembak tiap 300 ms selamanya dan
+        // `filter-changed` menendang halaman detail/tonton kembali
+        // ke daftar (bug 2026-12-10). `edited` menghidupkannya
+        // lagi via stop()+start().
         search-debounce := Timer {
             interval: 300ms;
-            triggered => { root.filter-changed(root.active-category, root.search-query); }
+            running: false;
+            triggered => {
+                self.running = false;
+                root.filter-changed(root.active-category, root.search-query);
+            }
         }
 
         HorizontalLayout {
@@ -2789,7 +2799,12 @@ slint::slint! {
                                     vertical-alignment: center;
                                     edited => {
                                         root.search-query = self.text;
-                                        search-debounce.restart();
+                                        // Mulai ulang hitung 300 ms dari
+                                        // ketikan terakhir: stop() lalu
+                                        // start() — restart() tidak jalan
+                                        // bila timer belum pernah start.
+                                        search-debounce.stop();
+                                        search-debounce.start();
                                     }
                                 }
                             }
