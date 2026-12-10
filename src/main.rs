@@ -7015,6 +7015,77 @@ fn spawn_play(
     });
 }
 
+/// Hasil percobaan unduh DLL libmpv (exe kecil).
+enum MpvDownload {
+    /// Bukan build exe kecil / konstanta unduhan kosong — tidak dicoba.
+    NotApplicable,
+    /// DLL kini tersedia di cache (baru diunduh + terverifikasi, atau
+    /// sudah ada dari sesi sebelumnya).
+    Ready,
+    /// Unduhan gagal; String adalah pesan Indonesia untuk ditampilkan.
+    Failed(String),
+    /// Pengguna menutup pemutar saat mengunduh — pemanggil diam saja.
+    Cancelled,
+}
+
+/// Coba unduh DLL libmpv untuk exe kecil (tanpa blob tertanam).
+/// Menampilkan progres di status pemutar ("Mengunduh pemutar… x%") dan
+/// memakai `play_inflight` sebagai pembatalan (tutup panel = batal).
+fn try_download_mpv(
+    ui_weak: &slint::Weak<AppWindow>,
+    state: &Arc<Mutex<AppState>>,
+) -> MpvDownload {
+    if crate::EMBEDDED_MPV_LEN != 0 {
+        return MpvDownload::NotApplicable; // Exe tunggal: DLL tertanam.
+    }
+    if crate::MPV_DOWNLOAD_FNV == 0 || crate::MPV_DOWNLOAD_LEN == 0 {
+        return MpvDownload::NotApplicable;
+    }
+    // Sudah ada di cache (mis. sesi sebelumnya sudah mengunduh)?
+    if mpv::downloaded_dll_path().is_some() {
+        return MpvDownload::Ready;
+    }
+    // Batal bila pemutar sudah ditutup sebelum unduhan mulai.
+    if !state.lock().unwrap().play_inflight {
+        return MpvDownload::Cancelled;
+    }
+    let ui_weak_prog = ui_weak.clone();
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(ui) = ui_weak_prog.upgrade() {
+            ui.set_player_loading(true);
+            ui.set_player_status("Mengunduh pemutar… 0%".into());
+        }
+    });
+    let state_cancel = Arc::clone(state);
+    match mpv::download_dll_zst(
+        crate::MPV_DOWNLOAD_URL,
+        crate::MPV_DOWNLOAD_FNV,
+        crate::MPV_DOWNLOAD_LEN,
+        &|downloaded, total| {
+            let text = match total {
+                Some(t) if t > 0 => {
+                    format!("Mengunduh pemutar… {}%", downloaded * 100 / t)
+                }
+                _ => format!(
+                    "Mengunduh pemutar… {:.1} MB",
+                    downloaded as f64 / 1_048_576.0
+                ),
+            };
+            let ui_weak2 = ui_weak.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(ui) = ui_weak2.upgrade() {
+                    ui.set_player_status(text.into());
+                }
+            });
+        },
+        &|| !state_cancel.lock().unwrap().play_inflight,
+    ) {
+        Ok(_) => MpvDownload::Ready,
+        Err(mpv::DownloadError::Cancelled) => MpvDownload::Cancelled,
+        Err(mpv::DownloadError::Failed(err)) => MpvDownload::Failed(err),
+    }
+}
+
 /// Mulai pemutar video tertanam (libmpv render API -> Slint Image).
 /// `start_pos` = posisi lanjutkan (detik, 0 = dari awal); `subtitle_url`
 /// dimuat bila ada; `watch_mode` menentukan penanganan bila mpv hilang.
@@ -7047,34 +7118,68 @@ fn start_embedded_player(
             },
         }
     };
+    // Bila libmpv tidak ditemukan dan ini build exe kecil (tanpa DLL
+    // tertanam): coba unduh DLL sekali saat pertama memutar, lalu coba
+    // muat lagi. Unduhan gagal -> lanjut ke penanganan error di bawah
+    // (panel / browser) dengan pesan unduhan; dibatalkan (panel ditutup
+    // saat mengunduh) -> diam saja.
+    let mut download_err: Option<String> = None;
+    let api = match api {
+        Some(api) => Some(api),
+        None => match try_download_mpv(&ui_weak, &state) {
+            MpvDownload::Ready => {
+                let mut st = state.lock().unwrap();
+                match mpv::MpvApi::load() {
+                    Ok(api) => {
+                        st.mpv_api = Some(Arc::clone(&api));
+                        Some(api)
+                    }
+                    Err(_) => None,
+                }
+            }
+            MpvDownload::Failed(err) => {
+                download_err = Some(err);
+                None
+            }
+            MpvDownload::Cancelled => return,
+            MpvDownload::NotApplicable => None,
+        },
+    };
     let api = match api {
         Some(api) => api,
         None => {
             finish_play(&state);
             state.lock().unwrap().playing = None;
+            // Pesan error: unduhan gagal -> pesan unduhan + ajakan coba
+            // lagi; bila tidak, pesan lama (mpv tidak ditemukan).
+            let (err_detail, err_banner, err_browser) = match download_err {
+                Some(err) => (
+                    format!("{err} — tekan Putar lagi untuk mencoba mengunduh."),
+                    format!(
+                        "{err} — tekan Putar lagi untuk mencoba, atau buka di browser lewat tombol di bawah."
+                    ),
+                    format!("{err} — dibuka di browser."),
+                ),
+                None => (
+                    "Pemutar video (mpv) tidak ditemukan — DLL tertanam maupun folder mpv/ tidak bisa dimuat."
+                        .to_string(),
+                    "Pemutar video (mpv) tidak ditemukan — buka di browser lewat tombol di bawah."
+                        .to_string(),
+                    "Pemutar video (mpv) tidak ditemukan — dibuka di browser.".to_string(),
+                ),
+            };
             if watch_mode {
                 let ui_weak2 = ui_weak.clone();
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(ui) = ui_weak2.upgrade() {
                         ui.set_player_loading(false);
-                        ui.set_player_error(
-                            "Pemutar video (mpv) tidak ditemukan — DLL tertanam maupun folder mpv/ tidak bisa dimuat.".into(),
-                        );
+                        ui.set_player_error(err_detail.into());
                         ui.set_player_status("Gagal memutar di aplikasi.".into());
-                        ui.set_status_banner(
-                            "Pemutar video (mpv) tidak ditemukan — buka di browser lewat tombol di bawah."
-                                .into(),
-                        );
+                        ui.set_status_banner(err_banner.into());
                     }
                 });
             } else {
-                open_in_browser(
-                    &ui_weak,
-                    &state,
-                    item_id,
-                    episode,
-                    "Pemutar video (mpv) tidak ditemukan — dibuka di browser.",
-                );
+                open_in_browser(&ui_weak, &state, item_id, episode, &err_browser);
             }
             return;
         }

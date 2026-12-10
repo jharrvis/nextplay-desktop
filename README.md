@@ -283,9 +283,9 @@ build pertama:
    file ini build gagal (Slint mengimpor font saat compile).
 2. **DLL pemutar** `mpv/libmpv-2.dll` — unduh build mpv Windows
    (mis. rilis shinchiro `mpv-winbuild-cmake` di GitHub), ekstrak
-   `libmpv-2.dll` ke folder `mpv/`. Build tetap jalan tanpa DLL ini,
-   tetapi exe hasil build tidak berisi pemutar tertanam (hanya memakai
-   folder `mpv/` di samping exe atau `libmpv` sistem saat runtime).
+   `libmpv-2.dll` ke folder `mpv/`. Build tetap jalan tanpa DLL ini:
+   exe hasil build menjadi **exe kecil** (~24 MB) yang mengunduh DLL
+   saat pertama memutar (lihat "Exe kecil + unduhan DLL" di bawah).
 3. **Portal key** `nextplay-api-key.txt` (opsional saat build) — bila
    tidak ada, key tertanam kosong dan aplikasi memakai file key di
    samping exe saat runtime. File ini **tidak pernah** di-commit.
@@ -301,18 +301,46 @@ diatur di `.cargo/config.toml`). Build target 0 warning. DLL pemutar
 byte, sudah stripped — `strip` tidak mengurangi lagi) **tertanam di
 dalam exe dalam bentuk terkompres zstd level 19** (~38,5 MB; dibuat
 `build.rs` dengan crate `zstd`, ditulis ke `OUT_DIR/libmpv-2.dll.zst`);
-saat runtime didekompres streaming ke cache `%TEMP%\NextPlay\mpv-<hash>\`
-dan dimuat dinamis dari sana (dlopen), jadi build tidak butuh file
-`.lib`/`.a`. Hasil dekompres diverifikasi panjang + hash FNV-1a sebelum
-dipakai. Portal key dibaca saat build dari `nextplay-api-key.txt` dan
-disimpan ter-obfuskasi di dalam exe (`build.rs`, tidak pernah dicetak);
-file key yang sama tetap berfungsi sebagai override saat runtime.
+saat runtime didekompres streaming ke cache
+`%LOCALAPPDATA%\NextPlay\mpv-<hash>\` (fallback `%TEMP%` bila
+LOCALAPPDATA tidak ada) dan dimuat dinamis dari sana (dlopen), jadi
+build tidak butuh file `.lib`/`.a`. Hasil dekompres diverifikasi panjang
++ hash FNV-1a sebelum dipakai. Portal key dibaca saat build dari
+`nextplay-api-key.txt` dan disimpan ter-obfuskasi di dalam exe
+(`build.rs`, tidak pernah dicetak); file key yang sama tetap berfungsi
+sebagai override saat runtime.
 Profil release: `opt-level = "z"`, `strip = true` (LTO /
 `codegen-units = 1` sengaja tidak dipakai — risiko OOM saat link di VM
 RAM ketat). Hasil build: satu file
 `target/x86_64-pc-windows-gnu/release/nextplay.exe` (**63.120.384 byte,
 ~60 MB**; sebelumnya 167.141.401 byte). Arsip unduhan:
 `nextplay.zip` ~47 MB (deflate) dan `nextplay.7z` ~43 MB (LZMA2).
+
+### Exe kecil + unduhan DLL saat pertama memutar
+
+Build **tanpa** `mpv/libmpv-2.dll` menghasilkan exe kecil (~24 MB)
+yang tidak menanam DLL. Saat pertama kali memutar, aplikasi mengunduh
+file `libmpv-2.dll.zst` (~38,5 MB) dari hosting NextPlay (R2,
+`https://pub-f60d397782494b2daf5adc841d1c40f3.r2.dev/libmpv-2.dll.zst`),
+lalu mendekompres + memverifikasinya (panjang 123.031.552 byte +
+hash FNV-1a) sebelum dipakai. Detail perilaku:
+
+- **Progres:** status pemutar menampilkan "Mengunduh pemutar… x%"
+  selama unduhan; menutup panel pemutar membatalkan unduhan.
+- **Cache:** DLL tersimpan di `%LOCALAPPDATA%\NextPlay\mpv-<hash>\`
+  (fallback `%TEMP%`) — pemutaran berikutnya tidak mengunduh lagi.
+  Satu lokasi cache dipakai exe tunggal (ekstrak) dan exe kecil
+  (unduhan).
+- **Gagal / offline:** panel menampilkan pesan Indonesia + ajakan
+  tekan Putar lagi untuk mencoba; di luar mode tonton, video dibuka
+  di browser seperti bila mpv tidak ditemukan. Tidak ada crash.
+- **Fallback:** folder `mpv/libmpv-2.dll` di samping exe tetap
+  dikenali dan dipakai sebelum mengunduh — letakkan DLL di sana
+  untuk memutar tanpa internet.
+- **Keamanan:** hanya DLL yang panjang + hash-nya cocok dengan
+  konstanta build (`build.rs`) yang dipakai; unduhan yang hash-nya
+  tidak cocok dibuang. URL + hash di `build.rs` hanya boleh diubah
+  bila file DLL di-host berubah (ukur ulang ketiganya sekaligus).
 
 ## Verifikasi pemutar (headless, VM)
 
