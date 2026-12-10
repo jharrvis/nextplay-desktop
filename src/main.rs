@@ -37,7 +37,7 @@ use slint::{Color, Model, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{
-    Arc, Condvar, Mutex,
+    Arc, Condvar, Mutex, OnceLock,
     atomic::{AtomicU64, Ordering},
 };
 use std::time::{Duration, Instant};
@@ -2410,6 +2410,16 @@ slint::slint! {
         callback watch-resume-from-start();
         callback watch-resume-dismissed();
 
+        // Debounce pencarian (~300 ms): tiap ketikan me-restart timer
+        // ini; fetch API baru jalan 300 ms setelah ketikan TERAKHIR,
+        // bukan per ketikan (sebelumnya tiap ketikan = 1 thread + 1
+        // client + 1 request API). Navigasi kategori tetap langsung
+        // karena memanggil filter-changed tanpa lewat timer ini.
+        search-debounce := Timer {
+            interval: 300ms;
+            triggered => { root.filter-changed(root.active-category, root.search-query); }
+        }
+
         HorizontalLayout {
             // 1. SIDEBAR NAVIGASI KIRI (Flat & Minimalis)
             Rectangle {
@@ -2779,7 +2789,7 @@ slint::slint! {
                                     vertical-alignment: center;
                                     edited => {
                                         root.search-query = self.text;
-                                        root.filter-changed(root.active-category, root.search-query);
+                                        search-debounce.restart();
                                     }
                                 }
                             }
@@ -5425,12 +5435,27 @@ fn load_api_key() -> Option<String> {
     None
 }
 
+/// Satu HTTP client bersama untuk seluruh aplikasi (connection pooling
+/// antar thread). Sebelumnya `api_client()` membuat `Client` baru di
+/// tiap pemanggilan (~20 titik) sehingga tiap thread = TLS handshake
+/// baru. `reqwest::blocking::Client` murah di-clone (Arc di dalamnya)
+/// dan clone-nya berbagi connection pool yang sama, jadi semua
+/// pemanggil lama tetap menerima `Client` by value tanpa perubahan.
+/// Client ini tanpa cookie store / header default selain User-Agent,
+/// jadi berbagi antar thread aman. (Client unduhan DLL PR #2 tetap
+/// terpisah karena butuh timeout 10 menit, bukan 15 detik.)
+static SHARED_CLIENT: OnceLock<reqwest::blocking::Client> = OnceLock::new();
+
 fn api_client() -> reqwest::blocking::Client {
-    reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .user_agent("NextPlay-Desktop/1.0")
-        .build()
-        .expect("gagal membuat HTTP client")
+    SHARED_CLIENT
+        .get_or_init(|| {
+            reqwest::blocking::Client::builder()
+                .timeout(Duration::from_secs(15))
+                .user_agent("NextPlay-Desktop/1.0")
+                .build()
+                .expect("gagal membuat HTTP client")
+        })
+        .clone()
 }
 
 /// Satu halaman daftar dari API. Mengembalikan item mentah (serde_json::Value)
@@ -6015,26 +6040,102 @@ fn decode_cover_rgb(
     Some((rgb.into_raw(), w, h))
 }
 
-// Cache cover yang sudah ter-decode (URL -> Slint Image). slint::Image
-// tidak bisa dikirim antar thread, jadi cache ini HANYA disentuh dari
-// thread UI (closure invoke_from_event_loop + callback Slint).
+/// Batas entri cache cover (LRU). Tiap cover ≤256×384×3 ≈ 295 KB
+/// (thumbnail), jadi 200 entri ≈ maks ~59 MB — cukup untuk beberapa
+/// halaman katalog + rail beranda tanpa tumbuh tanpa batas seperti
+/// sebelumnya (HashMap tanpa eviction; menelusuri banyak halaman bisa
+/// puluhan MB). Bukan cache disk — itu perbaikan terpisah.
+const MAX_COVER_CACHE_ENTRIES: usize = 200;
+
+/// Cache cover dengan batas + eviction LRU (URL -> Slint Image).
+/// Hanya disentuh dari thread UI (thread_local; slint::Image tidak
+/// bisa dikirim antar thread). `order` menyimpan URL dari yang paling
+/// lama dipakai (depan) ke terbaru (belakang); tiap `get`/`insert`
+/// memindahkan URL ke belakang.
+struct CoverCache {
+    map: HashMap<String, slint::Image>,
+    order: VecDeque<String>,
+    capacity: usize,
+}
+
+impl CoverCache {
+    fn new(capacity: usize) -> Self {
+        CoverCache {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+            capacity,
+        }
+    }
+
+    /// Ambil cover; bila ada, tandai sebagai baru dipakai.
+    fn get(&mut self, url: &str) -> Option<slint::Image> {
+        if !self.map.contains_key(url) {
+            return None;
+        }
+        self.touch(url);
+        self.map.get(url).cloned()
+    }
+
+    fn contains(&self, url: &str) -> bool {
+        self.map.contains_key(url)
+    }
+
+    /// Simpan cover; bila penuh, evict yang paling lama tidak dipakai.
+    /// Insert ulang kunci yang ada hanya memperbarui + menandai baru.
+    /// Kapasitas 0 = jangan simpan apa pun.
+    fn insert(&mut self, url: String, image: slint::Image) {
+        if self.capacity == 0 {
+            return;
+        }
+        if self.map.contains_key(&url) {
+            self.map.insert(url.clone(), image);
+            self.touch(&url);
+            return;
+        }
+        while self.map.len() >= self.capacity {
+            match self.order.pop_front() {
+                Some(old) => {
+                    self.map.remove(&old);
+                }
+                None => break,
+            }
+        }
+        self.order.push_back(url.clone());
+        self.map.insert(url, image);
+    }
+
+    /// Jumlah entri (dipakai tes unit).
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    fn touch(&mut self, url: &str) {
+        if let Some(pos) = self.order.iter().position(|u| u == url) {
+            let u = self.order.remove(pos).unwrap();
+            self.order.push_back(u);
+        }
+    }
+}
+
+impl Default for CoverCache {
+    fn default() -> Self {
+        CoverCache::new(MAX_COVER_CACHE_ENTRIES)
+    }
+}
+
 thread_local! {
-    static COVER_CACHE: RefCell<HashMap<String, slint::Image>> =
-        RefCell::new(HashMap::new());
+    static COVER_CACHE: RefCell<CoverCache> = RefCell::new(CoverCache::default());
 }
 
 /// Cover untuk daftar item, diambil dari cache (kosong bila belum termuat).
+/// Membaca lewat `get` menandai cover sebagai baru dipakai (LRU).
 fn covers_for(items: &[MediaItem]) -> Vec<slint::Image> {
     COVER_CACHE.with(|cache| {
-        let cache = cache.borrow();
+        let mut cache = cache.borrow_mut();
         items
             .iter()
-            .map(|it| {
-                cache
-                    .get(&it.cover_url.to_string())
-                    .cloned()
-                    .unwrap_or_default()
-            })
+            .map(|it| cache.get(&it.cover_url.to_string()).unwrap_or_default())
             .collect()
     })
 }
@@ -6196,7 +6297,7 @@ fn enqueue_covers(queue: &Arc<CoverQueue>, st: &mut AppState, items: &[MediaItem
     let mut guard = queue.jobs.lock().unwrap();
     for item in items {
         let url: String = item.cover_url.to_string();
-        let cached = COVER_CACHE.with(|c| c.borrow().contains_key(&url));
+        let cached = COVER_CACHE.with(|c| c.borrow().contains(&url));
         if url.is_empty() || cached || st.cover_inflight.contains(&url) {
             continue;
         }
@@ -7683,7 +7784,13 @@ fn save_history(entries: &[HistoryEntry]) {
         return;
     };
     if let Ok(text) = serde_json::to_string(entries) {
-        let _ = std::fs::write(&path, text);
+        // Tulis atomik (tmp+rename): bila aplikasi crash tepat saat
+        // tulis, file lama tetap utuh, bukan terpotong. `rename`
+        // menimpa file lama di Windows maupun Linux.
+        let tmp = path.with_extension("tmp");
+        if std::fs::write(&tmp, text).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
     }
 }
 
@@ -7777,9 +7884,9 @@ fn refresh_history_ui(ui: &AppWindow, st: &mut AppState, cover_queue: &Arc<Cover
     // Covers dari cache + antrean.
     let urls: Vec<String> = st.history.iter().map(|e| e.cover_url.clone()).collect();
     let covers: Vec<slint::Image> = COVER_CACHE.with(|cache| {
-        let cache = cache.borrow();
+        let mut cache = cache.borrow_mut();
         urls.iter()
-            .map(|u| cache.get(u).cloned().unwrap_or_default())
+            .map(|u| cache.get(u).unwrap_or_default())
             .collect()
     });
     let cmodel = ui.get_history_covers();
@@ -7804,7 +7911,7 @@ fn enqueue_cover_url(queue: &Arc<CoverQueue>, st: &mut AppState, item_id: i32, u
     if url.is_empty() {
         return;
     }
-    let cached = COVER_CACHE.with(|c| c.borrow().contains_key(url));
+    let cached = COVER_CACHE.with(|c| c.borrow().contains(url));
     if cached || st.cover_inflight.contains(url) {
         return;
     }
@@ -8079,77 +8186,84 @@ fn hero_slide_from_item(v: &Value, badge: &str, color: Color) -> Option<HeroSlid
 
 /// Hero beranda — fallback otomatis viral -> trending -> populer
 /// (keputusan user #3; maks 6 slide, dedup per slug, spec §1.2).
-fn fetch_hero_slides(client: &reqwest::blocking::Client, key: &str) -> Vec<HeroSlideData> {
+/// Slide hero beranda (maks 6). Data mentah diambil SEKALI oleh
+/// pemanggil (`spawn_home`) dan dipakai bersama untuk hero + rail —
+/// sebelumnya fungsi ini mengambil ulang /api/viral-trending,
+/// /api/trending?limit=30, dan /api/dramas?sort=popular&per_page=30
+/// padahal `spawn_home` mengambil ketiganya lagi untuk rail (3 request
+/// ganda per buka aplikasi). Bila suatu sumber gagal diambil pemanggil
+/// (irisan kosong), langkah itu dilewati seperti sebelumnya.
+fn fetch_hero_slides(
+    client: &reqwest::blocking::Client,
+    key: &str,
+    viral_chart: &[ViralItemData],
+    trending_raw: &[Value],
+    popular_raw: &[Value],
+) -> Vec<HeroSlideData> {
     let mut out: Vec<HeroSlideData> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     // 1. Chart viral (judul yang ada di NextPlay; perlu resolve detail
     //    untuk banner_local).
-    if let Ok(chart) = fetch_viral_chart(client, key) {
-        for v in chart {
-            if out.len() >= 6 {
-                break;
-            }
-            if !v.has_nextplay || v.slug.is_empty() || seen.contains(&v.slug) {
-                continue;
-            }
-            if let Ok(d) = fetch_json(client, key, &format!("/api/dramas/{}", v.slug)) {
-                let detail = if let Some(data) = d.get("data") {
-                    data.clone()
-                } else {
-                    d
-                };
-                if let Some(s) = hero_slide_from_item(
-                    &detail,
-                    "Viral",
-                    Color::from_rgb_u8(0x8B, 0x5C, 0xF6),
-                ) {
-                    seen.insert(v.slug.clone());
-                    out.push(s);
-                }
+    for v in viral_chart {
+        if out.len() >= 6 {
+            break;
+        }
+        if !v.has_nextplay || v.slug.is_empty() || seen.contains(&v.slug) {
+            continue;
+        }
+        if let Ok(d) = fetch_json(client, key, &format!("/api/dramas/{}", v.slug)) {
+            let detail = if let Some(data) = d.get("data") {
+                data.clone()
+            } else {
+                d
+            };
+            if let Some(s) = hero_slide_from_item(
+                &detail,
+                "Viral",
+                Color::from_rgb_u8(0x8B, 0x5C, 0xF6),
+            ) {
+                seen.insert(v.slug.clone());
+                out.push(s);
             }
         }
     }
     // 2. Lagi Naik Daun (item list sudah membawa semua field).
     if out.len() < 6 {
-        if let Ok((raw, _, _)) = fetch_list(client, key, "/api/trending?limit=30") {
-            for v in raw {
-                if out.len() >= 6 {
-                    break;
-                }
-                let slug = v.get("slug").and_then(|s| s.as_str()).unwrap_or("");
-                if slug.is_empty() || seen.contains(slug) {
-                    continue;
-                }
-                if let Some(s) = hero_slide_from_item(
-                    &v,
-                    "Sedang Naik Daun",
-                    Color::from_rgb_u8(0xF9, 0x73, 0x16),
-                ) {
-                    seen.insert(slug.to_string());
-                    out.push(s);
-                }
+        for v in trending_raw {
+            if out.len() >= 6 {
+                break;
+            }
+            let slug = v.get("slug").and_then(|s| s.as_str()).unwrap_or("");
+            if slug.is_empty() || seen.contains(slug) {
+                continue;
+            }
+            if let Some(s) = hero_slide_from_item(
+                v,
+                "Sedang Naik Daun",
+                Color::from_rgb_u8(0xF9, 0x73, 0x16),
+            ) {
+                seen.insert(slug.to_string());
+                out.push(s);
             }
         }
     }
     // 3. Paling Populer.
     if out.len() < 6 {
-        if let Ok((raw, _, _)) = fetch_list(client, key, "/api/dramas?sort=popular&per_page=30") {
-            for v in raw {
-                if out.len() >= 6 {
-                    break;
-                }
-                let slug = v.get("slug").and_then(|s| s.as_str()).unwrap_or("");
-                if slug.is_empty() || seen.contains(slug) {
-                    continue;
-                }
-                if let Some(s) = hero_slide_from_item(
-                    &v,
-                    "Paling Populer",
-                    Color::from_rgb_u8(0xF4, 0x3F, 0x5E),
-                ) {
-                    seen.insert(slug.to_string());
-                    out.push(s);
-                }
+        for v in popular_raw {
+            if out.len() >= 6 {
+                break;
+            }
+            let slug = v.get("slug").and_then(|s| s.as_str()).unwrap_or("");
+            if slug.is_empty() || seen.contains(slug) {
+                continue;
+            }
+            if let Some(s) = hero_slide_from_item(
+                v,
+                "Paling Populer",
+                Color::from_rgb_u8(0xF4, 0x3F, 0x5E),
+            ) {
+                seen.insert(slug.to_string());
+                out.push(s);
             }
         }
     }
@@ -8361,10 +8475,10 @@ fn set_viral_ui(ui: &AppWindow, st: &mut AppState, cover_queue: &Arc<CoverQueue>
         .collect();
     ui.set_viral_items(ModelRc::new(VecModel::from(viral_ui)));
     let covers: Vec<slint::Image> = COVER_CACHE.with(|cache| {
-        let cache = cache.borrow();
+        let mut cache = cache.borrow_mut();
         st.viral_items
             .iter()
-            .map(|v| cache.get(&v.cover_url).cloned().unwrap_or_default())
+            .map(|v| cache.get(&v.cover_url).unwrap_or_default())
             .collect()
     });
     ui.set_viral_covers(ModelRc::new(VecModel::from(covers)));
@@ -8426,7 +8540,21 @@ fn spawn_home(
         };
         let client = api_client();
         let favorites = state2.lock().unwrap().favorites.clone();
-        let slides = fetch_hero_slides(&client, &key);
+        // Tiap endpoint diambil SEKALI lalu dipakai bersama hero + rail
+        // (sebelumnya /api/viral-trending, /api/trending, dan
+        // /api/dramas?sort=popular diambil 2× — hemat ~3 request per
+        // buka aplikasi). Limit yang lebih besar dipakai karena 12 item
+        // pertama dari limit=30 sama dengan 12 item dari limit=12
+        // (urutan API deterministik; limit hanya memotong).
+        let viral_chart = fetch_viral_chart(&client, &key).unwrap_or_default();
+        let trending_raw: Vec<Value> = fetch_list(&client, &key, "/api/trending?limit=30")
+            .map(|(raw, _, _)| raw)
+            .unwrap_or_default();
+        let popular_raw: Vec<Value> =
+            fetch_list(&client, &key, "/api/dramas?sort=popular&per_page=30")
+                .map(|(raw, _, _)| raw)
+                .unwrap_or_default();
+        let slides = fetch_hero_slides(&client, &key, &viral_chart, &trending_raw, &popular_raw);
         let to_items = |res: Result<(Vec<Value>, i64, i64), String>| -> Vec<MediaItem> {
             res.map(|(raw, _, _)| {
                 raw.iter()
@@ -8435,12 +8563,16 @@ fn spawn_home(
             })
             .unwrap_or_default()
         };
-        let trending = to_items(fetch_list(&client, &key, "/api/trending?limit=12"));
-        let popular = to_items(fetch_list(
-            &client,
-            &key,
-            "/api/dramas?sort=popular&per_page=10",
-        ));
+        let trending: Vec<MediaItem> = trending_raw
+            .iter()
+            .take(12)
+            .filter_map(|v| item_from_json(v, &favorites))
+            .collect();
+        let popular: Vec<MediaItem> = popular_raw
+            .iter()
+            .take(10)
+            .filter_map(|v| item_from_json(v, &favorites))
+            .collect();
         let films = to_items(fetch_list(
             &client,
             &key,
@@ -8456,7 +8588,7 @@ fn spawn_home(
             &key,
             "/api/dramas?sort=latest&per_page=24",
         ));
-        let viral = fetch_viral_chart(&client, &key).unwrap_or_default();
+        let viral = viral_chart;
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(ui) = ui_weak2.upgrade() {
                 let mut st = state2.lock().unwrap();
@@ -8812,9 +8944,8 @@ fn open_detail(
         }
     }
     let cover = COVER_CACHE.with(|c| {
-        c.borrow()
+        c.borrow_mut()
             .get(item.cover_url.as_str())
-            .cloned()
             .unwrap_or_default()
     });
     ui.set_selected_item(item.clone());
@@ -10783,5 +10914,42 @@ mod tests {
             email: "a@b.c".into(),
         };
         assert!(!fresh.is_expired());
+    }
+
+    #[test]
+    fn cover_cache_evicts_least_recently_used() {
+        // Batas kecil (3) agar eviction teruji tanpa 200 entri.
+        let mut c = CoverCache::new(3);
+        let img = slint::Image::default();
+        c.insert("a".into(), img.clone());
+        c.insert("b".into(), img.clone());
+        c.insert("c".into(), img.clone());
+        assert_eq!(c.len(), 3);
+        // "a" baru dipakai -> "b" menjadi yang paling lama.
+        assert!(c.get("a").is_some());
+        c.insert("d".into(), img.clone());
+        assert_eq!(c.len(), 3);
+        assert!(c.get("b").is_none()); // "b" ter-evict
+        assert!(c.get("a").is_some());
+        assert!(c.get("c").is_some());
+        assert!(c.get("d").is_some());
+        // Insert ulang kunci yang ada: memperbarui tanpa menambah jumlah.
+        c.insert("a".into(), img.clone());
+        assert_eq!(c.len(), 3);
+        assert!(c.get("a").is_some());
+        // contains() tidak mengubah urutan LRU.
+        assert!(c.contains("c"));
+        c.insert("e".into(), img.clone());
+        assert!(c.get("c").is_none()); // "c" ter-evict (lebih lama dari "a"/"d")
+        assert!(c.get("e").is_some());
+    }
+
+    #[test]
+    fn cover_cache_capacity_zero_never_stores() {
+        // Kapasitas 0: insert tidak menyimpan apa pun (tidak infinite loop).
+        let mut c = CoverCache::new(0);
+        c.insert("a".into(), slint::Image::default());
+        assert_eq!(c.len(), 0);
+        assert!(c.get("a").is_none());
     }
 }

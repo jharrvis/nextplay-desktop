@@ -557,14 +557,7 @@ impl MpvApi {
 pub struct FrameState {
     dirty: Mutex<bool>,
     dirty_cv: Condvar,
-    surface: Mutex<Surface>,
     aspect: Mutex<Option<f64>>,
-}
-
-struct Surface {
-    width: u32,
-    height: u32,
-    data: Vec<u8>, // RGBA, width*height*4
 }
 
 impl FrameState {
@@ -572,11 +565,6 @@ impl FrameState {
         FrameState {
             dirty: Mutex::new(false),
             dirty_cv: Condvar::new(),
-            surface: Mutex::new(Surface {
-                width: 960,
-                height: 540,
-                data: vec![0u8; 960 * 540 * 4],
-            }),
             aspect: Mutex::new(None),
         }
     }
@@ -1015,16 +1003,21 @@ fn render_loop(
             continue;
         }
         let (w, h) = frame_state.render_size();
-        let rgb = {
-            let mut surface = frame_state.surface.lock().unwrap();
-            if surface.width != w || surface.height != h {
-                surface.width = w;
-                surface.height = h;
-                surface.data = vec![0u8; (w as usize) * (h as usize) * 4];
-            }
+        // Render LANGSUNG ke SharedPixelBuffer Slint (0 salinan CPU):
+        // mpv menulis frame ke memori buffer; buffer itu lalu dipindah
+        // ke thread UI sebagai Image. Sebelumnya ada 2 salinan penuh
+        // per frame (surface.data.clone() ~2 MB + clone_from_slice).
+        // `new` mengisi-nol buffer (~2 MB memset) lalu mpv menimpa
+        // seluruhnya; `make_mut_bytes` tidak menyalin karena buffer
+        // baru dibuat (refcount 1). Buffer dibuat baru tiap frame
+        // karena Image yang sedang tampil masih memegang buffer lama
+        // (memakai ulang buffer yang sama = race dengan UI).
+        let mut buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(w, h);
+        let rc = {
+            let bytes = buf.make_mut_bytes();
+            let ptr = bytes.as_mut_ptr() as *mut c_void;
             let mut size = [w as c_int, h as c_int];
             let mut stride = (w * 4) as c_int;
-            let ptr = surface.data.as_mut_ptr() as *mut c_void;
             let mut params = [
                 MpvRenderParam {
                     type_: MPV_RENDER_PARAM_SW_SIZE,
@@ -1047,12 +1040,11 @@ fn render_loop(
                     data: std::ptr::null_mut(),
                 },
             ];
-            let rc = unsafe { (api.render_render)(render_ctx, params.as_mut_ptr()) };
-            if rc < 0 {
-                continue;
-            }
-            surface.data.clone()
+            unsafe { (api.render_render)(render_ctx, params.as_mut_ptr()) }
         };
+        if rc < 0 {
+            continue;
+        }
         let is_first = first_frame;
         if is_first {
             first_frame = false;
@@ -1060,8 +1052,6 @@ fn render_loop(
         let ui_weak = ui_weak.clone();
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(ui) = ui_weak.upgrade() {
-                let buf =
-                    slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(&rgb, w, h);
                 ui.set_player_frame(slint::Image::from_rgba8(buf));
                 if is_first {
                     // Frame pertama tiba: loading selesai -> "Memutar".
