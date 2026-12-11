@@ -7174,7 +7174,7 @@ fn try_download_mpv(
     });
     let state_cancel = Arc::clone(state);
     match mpv::download_dll_zst(
-        crate::MPV_DOWNLOAD_URL,
+        crate::MPV_DOWNLOAD_URLS,
         crate::MPV_DOWNLOAD_FNV,
         crate::MPV_DOWNLOAD_LEN,
         &|downloaded, total| {
@@ -7270,7 +7270,9 @@ fn start_embedded_player(
             // lagi; bila tidak, pesan lama (mpv tidak ditemukan).
             let (err_detail, err_banner, err_browser) = match download_err {
                 Some(err) => (
-                    format!("{err} — tekan Putar lagi untuk mencoba mengunduh."),
+                    format!(
+                        "{err} — tekan Putar lagi untuk mencoba mengunduh. Unduhan manual: buka https://dl.nextplay.my.id/libmpv-2.dll.zip di browser, ekstrak, lalu letakkan libmpv-2.dll di folder mpv/ di samping exe dan tekan Putar lagi."
+                    ),
                     format!(
                         "{err} — tekan Putar lagi untuk mencoba, atau buka di browser lewat tombol di bawah."
                     ),

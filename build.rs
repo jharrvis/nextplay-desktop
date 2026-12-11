@@ -42,10 +42,14 @@ use std::path::{Path, PathBuf};
 /// sama; unit test `embedded_test_vector_round_trips` menangkap bila drift.
 const KEYSTREAM: &[u8] = b"NextPlayDesktopObfuscation2026";
 
-/// URL publik file .zst DLL + hash/panjang DLL yang diharapkan, untuk
-/// build TANPA mpv/libmpv-2.dll (exe kecil — lihat komentar di atas).
-const MPV_DOWNLOAD_URL: &str =
-    "https://pub-f60d397782494b2daf5adc841d1c40f3.r2.dev/libmpv-2.dll.zst";
+/// Daftar mirror unduhan DLL (dicoba berurutan). Mirror pertama R2 publik;
+/// mirror kedua custom domain di bucket R2 yang sama — untuk jaringan yang
+/// memblokir / mencegat sertifikat `*.r2.dev` (kasus user 2026-12-11:
+/// NET::ERR_CERT_COMMON_NAME_INVALID di jaringan user).
+const MPV_DOWNLOAD_URLS: &[&str] = &[
+    "https://pub-f60d397782494b2daf5adc841d1c40f3.r2.dev/libmpv-2.dll.zst",
+    "https://dl.nextplay.my.id/libmpv-2.dll.zst",
+];
 const MPV_DOWNLOAD_FNV: u64 = 0xd14b86e931341798;
 const MPV_DOWNLOAD_LEN: u64 = 123031552;
 
@@ -148,7 +152,7 @@ fn main() {
          pub const EMBEDDED_MPV_FNV: u64 = {};\n\
          pub const EMBEDDED_MPV_LEN: u64 = {};\n\
          pub const EMBEDDED_MPV_ZSTD_LEN: u64 = {};\n\
-         pub const MPV_DOWNLOAD_URL: &str = \"{}\";\n\
+         pub const MPV_DOWNLOAD_URLS: &[&str] = &[{}];\n\
          pub const MPV_DOWNLOAD_FNV: u64 = {};\n\
          pub const MPV_DOWNLOAD_LEN: u64 = {};\n",
         rust_array(&key_obf),
@@ -156,7 +160,11 @@ fn main() {
         dll_fnv,
         dll_len,
         dll_zstd_len,
-        MPV_DOWNLOAD_URL,
+        MPV_DOWNLOAD_URLS
+            .iter()
+            .map(|u| format!("\"{u}\""))
+            .collect::<Vec<_>>()
+            .join(", "),
         dl_fnv,
         dl_len,
     );
