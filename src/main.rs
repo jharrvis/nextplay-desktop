@@ -7154,7 +7154,10 @@ fn try_download_mpv(
     if crate::EMBEDDED_MPV_LEN != 0 {
         return MpvDownload::NotApplicable; // Exe tunggal: DLL tertanam.
     }
-    if crate::MPV_DOWNLOAD_FNV == 0 || crate::MPV_DOWNLOAD_LEN == 0 {
+    if crate::MPV_DOWNLOAD_FNV == 0
+        || crate::MPV_DOWNLOAD_LEN == 0
+        || crate::MPV_DOWNLOAD_SHA256.iter().all(|&b| b == 0)
+    {
         return MpvDownload::NotApplicable;
     }
     // Sudah ada di cache (mis. sesi sebelumnya sudah mengunduh)?
@@ -7176,6 +7179,7 @@ fn try_download_mpv(
     match mpv::download_dll_zst(
         crate::MPV_DOWNLOAD_URLS,
         crate::MPV_DOWNLOAD_FNV,
+        &crate::MPV_DOWNLOAD_SHA256,
         crate::MPV_DOWNLOAD_LEN,
         &|downloaded, total| {
             let text = match total {

@@ -29,6 +29,9 @@ arboard = "3"
 # Kompresi DLL di build.rs (host). Bila build.rs tidak bisa memakai zstd,
 # fallback-nya adalah flate2 (sudah ada di cache registry).
 zstd = "0.14"
+# SHA-256 DLL di build.rs (host): hash integritas DLL (lihat build.rs butir
+# 2/4). Dipakai juga runtime (src/mpv.rs) untuk verifikasi streaming.
+sha2 = "0.10"
 
 [profile.release]
 lto = false
