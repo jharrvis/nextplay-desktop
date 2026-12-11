@@ -227,6 +227,7 @@ pub enum DownloadError {
 fn download_client() -> Result<reqwest::blocking::Client, String> {
     let mut builder = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(600))
+        .connect_timeout(Duration::from_secs(30))
         .user_agent("NextPlay-Desktop/1.0");
     if let Ok(ca_path) = std::env::var("SSL_CERT_FILE") {
         if let Ok(pem) = std::fs::read(&ca_path) {
@@ -242,9 +243,50 @@ fn download_client() -> Result<reqwest::blocking::Client, String> {
         .map_err(|e| format!("gagal membuat HTTP client: {e}"))
 }
 
-/// Unduh .zst libmpv dari `url`, dekompres + verifikasi (panjang + hash
-/// FNV-1a) ke direktori cache `dll_cache_dir(fnv)`, dan kembalikan DLL
-/// terverifikasi.
+/// Rangkai pesan error reqwest + seluruh rantai penyebabnya, plus
+/// klasifikasi penyebabnya.
+///
+/// `Display` milik `reqwest::Error` hanya mencetak
+/// "error sending request for url (...)" dan membuang penyebabnya
+/// (DNS / connect / TLS) — persis yang membuat diagnosis bug unduhan
+/// DLL 2026-12-11 sulit. Rantai ini yang membedakan "sertifikat tidak
+/// cocok" dari "DNS gagal" dan "tidak bisa terhubung".
+fn error_chain_text(e: &reqwest::Error) -> String {
+    use std::error::Error as _;
+    let mut parts: Vec<String> = vec![e.to_string()];
+    let mut src = e.source();
+    while let Some(s) = src {
+        parts.push(s.to_string());
+        src = s.source();
+    }
+    let joined = parts.join(" | ");
+    let lower = joined.to_lowercase();
+    let kind = if lower.contains("certificate")
+        || lower.contains("tls")
+        || lower.contains("ssl")
+    {
+        "sertifikat TLS"
+    } else if lower.contains("dns")
+        || lower.contains("failed to lookup")
+        || lower.contains("name resolution")
+    {
+        "DNS"
+    } else if lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("deadline")
+    {
+        "timeout"
+    } else if lower.contains("connection refused") || lower.contains("connect") {
+        "tidak bisa terhubung"
+    } else {
+        "jaringan"
+    };
+    format!("{joined} (penyebab: {kind})")
+}
+
+/// Unduh .zst libmpv dari daftar `urls` (mirror, dicoba berurutan),
+/// dekompres + verifikasi (panjang + hash FNV-1a) ke direktori cache
+/// `dll_cache_dir(fnv)`, dan kembalikan DLL terverifikasi.
 ///
 /// - Cache yang sudah valid dipakai ulang tanpa mengunduh.
 /// - Unduhan ditulis streaming ke file `.zst.tmp` (bukan ke RAM), dengan
@@ -259,13 +301,13 @@ fn download_client() -> Result<reqwest::blocking::Client, String> {
 /// HTTPS_PROXY) dipakai otomatis oleh reqwest.
 #[allow(dead_code)] // Dipakai jalur Windows (exe kecil) + unit test.
 pub fn download_dll_zst(
-    url: &str,
+    urls: &[&str],
     fnv: u64,
     len: u64,
     on_progress: &dyn Fn(u64, Option<u64>),
     is_cancelled: &dyn Fn() -> bool,
 ) -> Result<DownloadOutcome, DownloadError> {
-    if fnv == 0 || len == 0 || url.is_empty() {
+    if fnv == 0 || len == 0 || urls.is_empty() || urls.iter().all(|u| u.is_empty()) {
         return Err(DownloadError::Failed(
             "unduhan pemutar tidak tersedia untuk build ini".to_string(),
         ));
@@ -284,16 +326,41 @@ pub fn download_dll_zst(
         ));
     }
     let client = download_client().map_err(DownloadError::Failed)?;
-    let mut resp = client
-        .get(url)
-        .send()
-        .map_err(|e| DownloadError::Failed(format!("tidak bisa mengunduh pemutar: {e}")))?;
-    let status = resp.status();
-    if !status.is_success() {
-        return Err(DownloadError::Failed(format!(
-            "unduhan pemutar gagal (HTTP {status})"
-        )));
+    // Coba tiap mirror berurutan; hanya gagal total bila semua gagal.
+    // (Kasus 2026-12-11: R2 publik gagal di jaringan user karena
+    // sertifikat `*.r2.dev` dicegat, tapi mirror custom domain lolos.)
+    let mut attempts: Vec<String> = Vec::new();
+    let mut resp: Option<reqwest::blocking::Response> = None;
+    for url in urls {
+        if url.is_empty() {
+            continue;
+        }
+        match client.get(*url).send() {
+            Ok(r) => {
+                let status = r.status();
+                if status.is_success() {
+                    resp = Some(r);
+                    break;
+                }
+                attempts.push(format!("{url}: HTTP {status}"));
+            }
+            Err(e) => {
+                attempts.push(format!("{url}: {}", error_chain_text(&e)));
+            }
+        }
+        if is_cancelled() {
+            return Err(DownloadError::Cancelled);
+        }
     }
+    let mut resp = match resp {
+        Some(r) => r,
+        None => {
+            return Err(DownloadError::Failed(format!(
+                "gagal mengunduh pemutar dari semua mirror: {}",
+                attempts.join("; ")
+            )))
+        }
+    };
     let total = resp.content_length();
     let zst_tmp = dir.join("libmpv-2.dll.zst.tmp");
     let mut out = match std::fs::File::create(&zst_tmp) {
@@ -1329,7 +1396,7 @@ mod tests {
         let cache_dir = dll_cache_dir(crate::MPV_DOWNLOAD_FNV);
         let _ = std::fs::remove_dir_all(&cache_dir);
         let outcome = download_dll_zst(
-            crate::MPV_DOWNLOAD_URL,
+            crate::MPV_DOWNLOAD_URLS,
             crate::MPV_DOWNLOAD_FNV,
             crate::MPV_DOWNLOAD_LEN,
             &|downloaded, total| {
@@ -1348,7 +1415,7 @@ mod tests {
         assert!(!cache_dir.join("libmpv-2.dll.zst.tmp").exists());
         // Panggilan kedua memakai cache tanpa mengunduh.
         let again = download_dll_zst(
-            crate::MPV_DOWNLOAD_URL,
+            crate::MPV_DOWNLOAD_URLS,
             crate::MPV_DOWNLOAD_FNV,
             crate::MPV_DOWNLOAD_LEN,
             &|_, _| {},
@@ -1358,5 +1425,49 @@ mod tests {
         assert_eq!(again.downloaded_bytes, 0);
         assert_eq!(again.path, outcome.path);
         let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    /// Fallback mirror: URL pertama mati (port tertutup -> send error),
+    /// URL kedua (custom domain dl.nextplay.my.id) live. Membuktikan
+    /// loop mirror bekerja ujung-ke-ujung — persis jalur yang dipakai
+    /// user yang jaringannya mencegat `*.r2.dev`.
+    /// Dijalankan eksplisit (`cargo test --release
+    /// download_falls_back -- --ignored`) — mengunduh ~38 MB.
+    #[test]
+    #[ignore]
+    fn download_falls_back_to_second_url() {
+        let cache_dir = dll_cache_dir(crate::MPV_DOWNLOAD_FNV);
+        let _ = std::fs::remove_dir_all(&cache_dir);
+        let urls = [
+            "http://127.0.0.1:9/libmpv-2.dll.zst",
+            crate::MPV_DOWNLOAD_URLS[1],
+        ];
+        let outcome = download_dll_zst(
+            &urls,
+            crate::MPV_DOWNLOAD_FNV,
+            crate::MPV_DOWNLOAD_LEN,
+            &|_, _| {},
+            &|| false,
+        )
+        .expect("fallback ke mirror kedua");
+        assert_eq!(outcome.downloaded_bytes, 38_460_608);
+        let bytes = std::fs::read(&outcome.path).unwrap();
+        assert_eq!(bytes.len() as u64, crate::MPV_DOWNLOAD_LEN);
+        assert_eq!(fnv1a(&bytes), crate::MPV_DOWNLOAD_FNV);
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    /// Klasifikasi rantai error: koneksi ditolak harus dikenali sebagai
+    /// "tidak bisa terhubung", bukan sekadar "error sending request".
+    #[test]
+    fn error_chain_classifies_connection_refused() {
+        let client = download_client().expect("client");
+        let err = client
+            .get("http://127.0.0.1:9/tes")
+            .send()
+            .expect_err("port 9 tertutup, harus gagal");
+        let text = error_chain_text(&err);
+        assert!(text.contains("tidak bisa terhubung"), "{text}");
+        assert!(text.contains("127.0.0.1:9"), "{text}");
     }
 }
