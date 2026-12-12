@@ -1,9 +1,12 @@
 // ============================================================================
 // libmpv — pemutar video tertanam (embedded) via render API (software).
 // ============================================================================
-// libmpv dimuat dinamis saat runtime (dlopen) dari mpv/libmpv-2.dll di
-// samping executable (fallback: nama sistem libmpv). Tidak ada dependensi
-// link-time ke libmpv, jadi build Windows tidak butuh file .lib/.a.
+// libmpv dimuat dinamis saat runtime (dlopen) dari cache terverifikasi
+// (ekstrak tertanam / unduhan) atau mpv/libmpv-2.dll di samping
+// executable — yang terakhir HANYA bila SHA-256-nya cocok. Nama sistem
+// (libmpv.so.* / pencarian PATH) tidak lagi dipakai. Tidak ada
+// dependensi link-time ke libmpv, jadi build Windows tidak butuh file
+// .lib/.a.
 //
 // Video dirender oleh mpv ke buffer RGBA di memori (MPV_RENDER_API_TYPE_SW),
 // lalu buffer itu diubah menjadi Slint Image dan ditampilkan DI DALAM
@@ -15,8 +18,10 @@
 // ============================================================================
 
 use libloading::Library;
+use sha2::{Digest, Sha256};
 use slint::Weak;
 use std::ffi::{c_char, c_double, c_int, c_void, CString};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -37,8 +42,10 @@ use std::time::{Duration, Instant};
 // Cache per-pengguna: %LOCALAPPDATA%\NextPlay\mpv-<hash>\libmpv-2.dll
 // (fallback %TEMP% bila LOCALAPPDATA tidak ada). Dekompresi streaming
 // langsung ke file (tidak menahan 123 MB di RAM); hasil diverifikasi
-// panjang + hash FNV-1a sebelum dipakai. Folder mpv/ di samping exe
-// tetap dikenali sebagai fallback (mis. DLL diperbarui tanpa rebuild).
+// panjang + hash SHA-256 sebelum dipakai. Folder mpv/ di samping exe
+// tetap dikenali sebagai fallback (mis. DLL diperbarui tanpa rebuild)
+// — TAPI hanya bila hash SHA-256-nya cocok (lihat
+// `verified_manual_dll`); DLL manual yang hash-nya salah DITOLAK.
 // Di luar Windows tidak ada byte tertanam yang dipakai saat runtime —
 // blob tetap disertakan agar unit test bisa memverifikasi dekompresi
 // (binary Linux uji saja, bukan deliverable).
@@ -49,6 +56,9 @@ pub const EMBEDDED_DLL_ZSTD: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/libmpv-2.dll.zst"));
 
 /// FNV-1a 64-bit — HARUS sama dengan implementasi di build.rs.
+/// Dipakai HANYA untuk nama folder cache (`dll_cache_dir`) — BUKAN
+/// verifikasi keamanan (FNV-1a bukan hash kriptografis; tabrakan bisa
+/// dibuat sengaja). Verifikasi keamanan memakai SHA-256 (di bawah).
 #[allow(dead_code)] // Dipakai jalur Windows + unit test.
 pub fn fnv1a(data: &[u8]) -> u64 {
     let mut hash: u64 = 0xcbf29ce484222325;
@@ -57,6 +67,30 @@ pub fn fnv1a(data: &[u8]) -> u64 {
         hash = hash.wrapping_mul(0x100000001b3);
     }
     hash
+}
+
+/// SHA-256 dari byte di memori (payload kecil / unit test).
+#[allow(dead_code)] // Dipakai unit test (di produksi hashing selalu streaming file).
+pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+    Sha256::digest(data).into()
+}
+
+/// SHA-256 dari file, dihitung STREAMING per chunk 64 KB (BufReader) —
+/// file DLL 123 MB TIDAK PERNAH dimuat utuh ke RAM. None bila file
+/// tidak bisa dibuka/dibaca.
+pub fn sha256_file(path: &Path) -> Option<[u8; 32]> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut reader = std::io::BufReader::with_capacity(64 * 1024, file);
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => hasher.update(&buf[..n]),
+            Err(_) => return None,
+        }
+    }
+    Some(hasher.finalize().into())
 }
 
 /// Direktori cache DLL per-pengguna (Windows): %LOCALAPPDATA%\NextPlay\mpv-<hash>,
@@ -81,23 +115,31 @@ pub fn dll_cache_dir(fnv: u64) -> PathBuf {
         .join(format!("mpv-{fnv:016x}"))
 }
 
-/// Cek file DLL di `path`: panjang + hash FNV-1a harus cocok.
-pub fn verify_dll_file(path: &Path, fnv: u64, len: u64) -> bool {
-    if len == 0 {
+/// Cek file DLL di `path`: panjang + hash SHA-256 harus cocok.
+/// Dihitung streaming (lihat `sha256_file`) — file 123 MB tidak
+/// dimuat ke RAM. Panjang 0 / hash nol selalu ditolak.
+pub fn verify_dll_file(path: &Path, sha256: &[u8; 32], len: u64) -> bool {
+    if len == 0 || sha256.iter().all(|&b| b == 0) {
         return false;
     }
-    std::fs::read(path)
-        .map(|b| b.len() as u64 == len && fnv1a(&b) == fnv)
-        .unwrap_or(false)
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if meta.len() != len {
+        return false;
+    }
+    sha256_file(path).is_some_and(|h| &h == sha256)
 }
 
 /// Path DLL di cache bila sudah ada dan terverifikasi, None bila belum.
-pub fn cached_dll_path(fnv: u64, len: u64) -> Option<PathBuf> {
+/// `fnv` HANYA menentukan nama folder cache; verifikasi keamanan
+/// memakai `sha256` + `len`.
+pub fn cached_dll_path(fnv: u64, sha256: &[u8; 32], len: u64) -> Option<PathBuf> {
     if fnv == 0 || len == 0 {
         return None;
     }
     let path = dll_cache_dir(fnv).join("libmpv-2.dll");
-    if verify_dll_file(&path, fnv, len) {
+    if verify_dll_file(&path, sha256, len) {
         Some(path)
     } else {
         None
@@ -108,19 +150,24 @@ pub fn cached_dll_path(fnv: u64, len: u64) -> Option<PathBuf> {
 /// Hanya bermakna bila build menanam konstanta unduhan (exe kecil).
 #[allow(dead_code)] // Dipakai jalur Windows + unit test.
 pub fn downloaded_dll_path() -> Option<PathBuf> {
-    cached_dll_path(crate::MPV_DOWNLOAD_FNV, crate::MPV_DOWNLOAD_LEN)
+    cached_dll_path(
+        crate::MPV_DOWNLOAD_FNV,
+        &crate::MPV_DOWNLOAD_SHA256,
+        crate::MPV_DOWNLOAD_LEN,
+    )
 }
 
 /// Pastikan file di `dir/libmpv-2.dll` berisi tepat `bytes` (panjang +
-/// hash cocok); bila belum ada / berbeda, tulis ulang. Mengembalikan path
-/// bila file akhir terverifikasi, None bila tidak bisa ditulis/diverifikasi.
+/// hash SHA-256 cocok); bila belum ada / berbeda, tulis ulang.
+/// Mengembalikan path bila file akhir terverifikasi, None bila tidak
+/// bisa ditulis/diverifikasi.
 #[allow(dead_code)] // Dipakai jalur Windows + unit test.
-pub fn ensure_extracted(bytes: &[u8], fnv: u64, len: u64, dir: &Path) -> Option<PathBuf> {
+pub fn ensure_extracted(bytes: &[u8], sha256: &[u8; 32], len: u64, dir: &Path) -> Option<PathBuf> {
     if bytes.is_empty() || len == 0 {
         return None;
     }
     let path = dir.join("libmpv-2.dll");
-    if verify_dll_file(&path, fnv, len) {
+    if verify_dll_file(&path, sha256, len) {
         return Some(path);
     }
     if std::fs::create_dir_all(dir).is_err() {
@@ -129,7 +176,7 @@ pub fn ensure_extracted(bytes: &[u8], fnv: u64, len: u64, dir: &Path) -> Option<
     if std::fs::write(&path, bytes).is_err() {
         return None;
     }
-    if verify_dll_file(&path, fnv, len) {
+    if verify_dll_file(&path, sha256, len) {
         Some(path)
     } else {
         let _ = std::fs::remove_file(&path);
@@ -138,7 +185,7 @@ pub fn ensure_extracted(bytes: &[u8], fnv: u64, len: u64, dir: &Path) -> Option<
 }
 
 /// Dekompres blob zstd `compressed` ke `dir/libmpv-2.dll` dan verifikasi
-/// (panjang + hash FNV-1a harus cocok dengan `fnv`/`len` DLL mentah).
+/// (panjang + hash SHA-256 harus cocok dengan `sha256`/`len` DLL mentah).
 /// Cache yang sudah benar dipakai ulang tanpa dekompres. Dekompresi
 /// streaming ke file `.tmp` lalu di-rename — bila gagal / terpotong,
 /// file `.tmp` dibersihkan dan None dikembalikan. Mengembalikan path
@@ -146,7 +193,7 @@ pub fn ensure_extracted(bytes: &[u8], fnv: u64, len: u64, dir: &Path) -> Option<
 #[allow(dead_code)] // Dipakai jalur Windows + unit test.
 pub fn ensure_extracted_zstd(
     compressed: &[u8],
-    fnv: u64,
+    sha256: &[u8; 32],
     len: u64,
     dir: &Path,
 ) -> Option<PathBuf> {
@@ -154,7 +201,7 @@ pub fn ensure_extracted_zstd(
         return None;
     }
     let path = dir.join("libmpv-2.dll");
-    if verify_dll_file(&path, fnv, len) {
+    if verify_dll_file(&path, sha256, len) {
         return Some(path);
     }
     if std::fs::create_dir_all(dir).is_err() {
@@ -177,7 +224,7 @@ pub fn ensure_extracted_zstd(
         return None;
     }
     drop(writer);
-    if !verify_dll_file(&tmp_path, fnv, len) {
+    if !verify_dll_file(&tmp_path, sha256, len) {
         let _ = std::fs::remove_file(&tmp_path);
         return None;
     }
@@ -189,13 +236,13 @@ pub fn ensure_extracted_zstd(
 }
 
 /// Dekompres file .zst di `zst_path` ke `dir/libmpv-2.dll` dan verifikasi
-/// (panjang + hash FNV-1a). Dipakai jalur unduhan setelah file .zst
+/// (panjang + hash SHA-256). Dipakai jalur unduhan setelah file .zst
 /// selesai diunduh; juga bisa diuji tanpa jaringan. File .zst dibiarkan
 /// apa adanya oleh fungsi ini (pemanggil yang menghapusnya).
 #[allow(dead_code)] // Dipakai jalur unduhan + unit test.
-pub fn extract_zst_file(zst_path: &Path, fnv: u64, len: u64, dir: &Path) -> Option<PathBuf> {
+pub fn extract_zst_file(zst_path: &Path, sha256: &[u8; 32], len: u64, dir: &Path) -> Option<PathBuf> {
     let bytes = std::fs::read(zst_path).ok()?;
-    ensure_extracted_zstd(&bytes, fnv, len, dir)
+    ensure_extracted_zstd(&bytes, sha256, len, dir)
 }
 
 /// Hasil unduhan .zst yang berhasil diverifikasi.
@@ -228,7 +275,30 @@ fn download_client() -> Result<reqwest::blocking::Client, String> {
     let mut builder = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(600))
         .connect_timeout(Duration::from_secs(30))
-        .user_agent("NextPlay-Desktop/1.0");
+        .user_agent("NextPlay-Desktop/1.0")
+        // Redirect hanya ke HTTPS, maks 3 kali: mirror yang dibajak
+        // tidak boleh mengalihkan unduhan DLL ke http:// (atau ke host
+        // lain yang tidak terenkripsi). Redirect yang melanggar -> stop,
+        // reqwest mengembalikan error dan mirror berikutnya dicoba.
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            // previous() termasuk URL awal (bukan redirect), jadi
+            // len 4 = redirect ke-4 -> stop; maks 3 redirect diikuti.
+            if attempt.previous().len() > 3 {
+                return attempt.stop();
+            }
+            if attempt.url().scheme() == "https" {
+                attempt.follow()
+            } else {
+                attempt.stop()
+            }
+        }));
+    // HTTPS-only di build produksi: unduhan DLL tidak boleh lewat
+    // http:// polos. Unit test memakai http://127.0.0.1:9 (server lokal
+    // mati / mirror tiruan), jadi penguncian ini dimatikan saat test.
+    #[cfg(not(test))]
+    {
+        builder = builder.https_only(true);
+    }
     if let Ok(ca_path) = std::env::var("SSL_CERT_FILE") {
         if let Ok(pem) = std::fs::read(&ca_path) {
             if let Ok(certs) = reqwest::Certificate::from_pem_bundle(&pem) {
@@ -261,7 +331,42 @@ fn error_chain_text(e: &reqwest::Error) -> String {
     }
     let joined = parts.join(" | ");
     let lower = joined.to_lowercase();
-    let kind = if lower.contains("certificate")
+    // Klasifikasi berdasarkan API reqwest dulu (is_connect / is_timeout
+    // + downcast ke std::io::Error), baru pola teks sebagai cadangan —
+    // pesan error boleh berubah antar versi reqwest, flag API tidak.
+    let io_kind = {
+        let mut cur = e.source();
+        let mut found = None;
+        while let Some(s) = cur {
+            if let Some(io_err) = s.downcast_ref::<std::io::Error>() {
+                found = Some(io_err.kind());
+                break;
+            }
+            cur = s.source();
+        }
+        found
+    };
+    let kind = if e.is_timeout()
+        || lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("deadline")
+    {
+        "timeout"
+    } else if e.is_connect()
+        || matches!(
+            io_kind,
+            Some(
+                std::io::ErrorKind::ConnectionRefused
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::NotConnected
+            )
+        )
+        || lower.contains("connection refused")
+        || lower.contains("connect")
+    {
+        "tidak bisa terhubung"
+    } else if lower.contains("certificate")
         || lower.contains("tls")
         || lower.contains("ssl")
     {
@@ -271,13 +376,6 @@ fn error_chain_text(e: &reqwest::Error) -> String {
         || lower.contains("name resolution")
     {
         "DNS"
-    } else if lower.contains("timed out")
-        || lower.contains("timeout")
-        || lower.contains("deadline")
-    {
-        "timeout"
-    } else if lower.contains("connection refused") || lower.contains("connect") {
-        "tidak bisa terhubung"
     } else {
         "jaringan"
     };
@@ -285,13 +383,18 @@ fn error_chain_text(e: &reqwest::Error) -> String {
 }
 
 /// Unduh .zst libmpv dari daftar `urls` (mirror, dicoba berurutan),
-/// dekompres + verifikasi (panjang + hash FNV-1a) ke direktori cache
+/// dekompres + verifikasi (panjang + hash SHA-256) ke direktori cache
 /// `dll_cache_dir(fnv)`, dan kembalikan DLL terverifikasi.
+///
+/// `fnv` HANYA menentukan nama folder cache; verifikasi keamanan
+/// memakai `sha256` + `len`. File .zst hasil unduhan juga diverifikasi
+/// SHA-256-nya (konstanta `MPV_DOWNLOAD_ZST_SHA256`) sebelum dekompres
+/// — arsip yang tidak cocok dibuang tanpa pernah didekompres/dipakai.
 ///
 /// - Cache yang sudah valid dipakai ulang tanpa mengunduh.
 /// - Unduhan ditulis streaming ke file `.zst.tmp` (bukan ke RAM), dengan
 ///   callback progres `on_progress(downloaded, total)` per chunk;
-///   `is_cancelled` diperiksa tiap chunk.
+///   `is_cancelled` diperiksa sebelum request pertama dan tiap chunk.
 /// - File `.zst` hasil unduhan dihapus setelah dekompres (atau bila gagal).
 /// - Gagal (jaringan / HTTP / tidak lengkap / hash tidak cocok /
 ///   dibatalkan) -> Err, tanpa panic dan tanpa file setengah jadi di cache.
@@ -303,17 +406,23 @@ fn error_chain_text(e: &reqwest::Error) -> String {
 pub fn download_dll_zst(
     urls: &[&str],
     fnv: u64,
+    sha256: &[u8; 32],
     len: u64,
     on_progress: &dyn Fn(u64, Option<u64>),
     is_cancelled: &dyn Fn() -> bool,
 ) -> Result<DownloadOutcome, DownloadError> {
-    if fnv == 0 || len == 0 || urls.is_empty() || urls.iter().all(|u| u.is_empty()) {
+    if fnv == 0
+        || len == 0
+        || sha256.iter().all(|&b| b == 0)
+        || urls.is_empty()
+        || urls.iter().all(|u| u.is_empty())
+    {
         return Err(DownloadError::Failed(
             "unduhan pemutar tidak tersedia untuk build ini".to_string(),
         ));
     }
     // Cache valid -> pakai ulang, tanpa jaringan.
-    if let Some(p) = cached_dll_path(fnv, len) {
+    if let Some(p) = cached_dll_path(fnv, sha256, len) {
         return Ok(DownloadOutcome {
             path: p,
             downloaded_bytes: 0,
@@ -329,9 +438,14 @@ pub fn download_dll_zst(
     // Coba tiap mirror berurutan; hanya gagal total bila semua gagal.
     // (Kasus 2026-12-11: R2 publik gagal di jaringan user karena
     // sertifikat `*.r2.dev` dicegat, tapi mirror custom domain lolos.)
+    // Pembatalan dicek SEBELUM request pertama — pemutar yang ditutup
+    // sebelum unduhan mulai tidak boleh memulai request sama sekali.
     let mut attempts: Vec<String> = Vec::new();
     let mut resp: Option<reqwest::blocking::Response> = None;
     for url in urls {
+        if is_cancelled() {
+            return Err(DownloadError::Cancelled);
+        }
         if url.is_empty() {
             continue;
         }
@@ -373,7 +487,6 @@ pub fn download_dll_zst(
     };
     // Baca streaming per 64 KB (blocking::Response implements Read):
     // progres per chunk, pembatalan diperiksa tiap chunk.
-    use std::io::Read;
     let mut buf = [0u8; 64 * 1024];
     let mut downloaded: u64 = 0;
     loop {
@@ -415,8 +528,23 @@ pub fn download_dll_zst(
             ));
         }
     }
+    // Verifikasi SHA-256 arsip .zst SEBELUM dekompres: arsip dari mirror
+    // yang tidak cocok dengan konstanta build dibuang tanpa dipakai.
+    // (Dilewati bila konstanta .zst kosong — mis. build lama; verifikasi
+    // SHA-256 DLL hasil dekompres di bawah tetap berjalan.)
+    if crate::MPV_DOWNLOAD_ZST_SHA256.iter().any(|&b| b != 0) {
+        match sha256_file(&zst_tmp) {
+            Some(h) if h == crate::MPV_DOWNLOAD_ZST_SHA256 => {}
+            _ => {
+                let _ = std::fs::remove_file(&zst_tmp);
+                return Err(DownloadError::Failed(
+                    "verifikasi pemutar gagal (hash arsip tidak cocok)".to_string(),
+                ));
+            }
+        }
+    }
     // Dekompres + verifikasi lewat jalur yang sama dengan blob tertanam.
-    let path = match extract_zst_file(&zst_tmp, fnv, len, &dir) {
+    let path = match extract_zst_file(&zst_tmp, sha256, len, &dir) {
         Some(p) => p,
         None => {
             let _ = std::fs::remove_file(&zst_tmp);
@@ -440,10 +568,45 @@ fn embedded_dll_path() -> Option<PathBuf> {
     }
     ensure_extracted_zstd(
         EMBEDDED_DLL_ZSTD,
-        crate::EMBEDDED_MPV_FNV,
+        &crate::EMBEDDED_MPV_SHA256,
         crate::EMBEDDED_MPV_LEN,
         &dll_cache_dir(crate::EMBEDDED_MPV_FNV),
     )
+}
+
+/// Identitas DLL yang diharapkan: (SHA-256, panjang). Exe tunggal
+/// memakai konstanta tertanam; exe kecil memakai konstanta unduhan.
+/// None bila build tidak menanam identitas apa pun.
+fn expected_dll_identity() -> Option<(&'static [u8; 32], u64)> {
+    if crate::EMBEDDED_MPV_LEN != 0 {
+        Some((&crate::EMBEDDED_MPV_SHA256, crate::EMBEDDED_MPV_LEN))
+    } else if crate::MPV_DOWNLOAD_LEN != 0 {
+        Some((&crate::MPV_DOWNLOAD_SHA256, crate::MPV_DOWNLOAD_LEN))
+    } else {
+        None
+    }
+}
+
+/// DLL manual di samping exe (`mpv/libmpv-2.dll` lalu `libmpv-2.dll`),
+/// HANYA bila panjang + SHA-256 cocok dengan identitas yang diharapkan.
+/// Kandidat yang hash-nya salah DITOLAK (tidak pernah dimuat) — DLL
+/// yang ditaruh penyerang di samping exe tidak boleh dieksekusi.
+/// Path absolut (dari current_exe) dipertahankan. Di luar Windows
+/// berlaku cara yang sama; DLL hasil unduhan di cache sudah
+/// terverifikasi lewat `downloaded_dll_path`.
+fn verified_manual_dll(exe_dir: &Path) -> Option<PathBuf> {
+    let Some((sha256, len)) = expected_dll_identity() else {
+        return None;
+    };
+    for cand in [
+        exe_dir.join("mpv").join("libmpv-2.dll"),
+        exe_dir.join("libmpv-2.dll"),
+    ] {
+        if verify_dll_file(&cand, sha256, len) {
+            return Some(cand);
+        }
+    }
+    None
 }
 
 // --- Konstanta libmpv ---
@@ -531,9 +694,13 @@ pub struct MpvApi {
 impl MpvApi {
     /// Muat libmpv. Urutan kandidat (Windows): DLL hasil ekstrak dari
     /// binary tertanam dulu, lalu DLL hasil unduhan di cache, lalu
-    /// mpv/libmpv-2.dll di samping exe, lalu nama sistem. Di luar
-    /// Windows: DLL hasil unduhan di cache, folder mpv/ di samping exe,
-    /// lalu nama sistem (libmpv.so.*).
+    /// mpv/libmpv-2.dll / libmpv-2.dll di samping exe — keduanya HANYA
+    /// bila SHA-256-nya terverifikasi (lihat `verified_manual_dll`).
+    /// Di luar Windows: DLL hasil unduhan di cache, lalu folder mpv/
+    /// di samping exe (terverifikasi juga). Nama telanjang
+    /// ("libmpv-2.dll", "libmpv.so.*") SENGAJA DIHAPUS (PR #6): memuat
+    /// dari urutan pencarian DLL sistem berarti DLL apa pun yang
+    /// ditaruh di PATH / direktori kerja bisa dieksekusi.
     pub fn load() -> Result<Arc<MpvApi>, String> {
         let mut candidates: Vec<PathBuf> = Vec::new();
         #[cfg(windows)]
@@ -545,12 +712,10 @@ impl MpvApi {
         }
         if let Ok(exe) = std::env::current_exe() {
             if let Some(dir) = exe.parent() {
-                candidates.push(dir.join("mpv").join("libmpv-2.dll"));
-                candidates.push(dir.join("libmpv-2.dll"));
+                if let Some(manual) = verified_manual_dll(dir) {
+                    candidates.push(manual);
+                }
             }
-        }
-        for name in ["libmpv-2.dll", "libmpv.so.2", "libmpv.so.1", "libmpv.so"] {
-            candidates.push(PathBuf::from(name));
         }
         let mut last_err = String::new();
         for path in candidates {
@@ -1166,6 +1331,35 @@ mod tests {
     }
 
     #[test]
+    fn sha256_helpers_match_known_vectors() {
+        // Vektor uji SHA-256 (FIPS 180-4): string kosong + "abc".
+        assert_eq!(
+            sha256_bytes(b""),
+            [
+                0xe3, 0xb0, 0xc4, 0x42, 0x98, 0xfc, 0x1c, 0x14, 0x9a, 0xfb, 0xf4, 0xc8, 0x99,
+                0x6f, 0xb9, 0x24, 0x27, 0xae, 0x41, 0xe4, 0x64, 0x9b, 0x93, 0x4c, 0xa4, 0x95,
+                0x99, 0x1b, 0x78, 0x52, 0xb8, 0x55
+            ]
+        );
+        assert_eq!(
+            sha256_bytes(b"abc"),
+            [
+                0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d,
+                0xae, 0x22, 0x23, 0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c, 0xb4, 0x10,
+                0xff, 0x61, 0xf2, 0x00, 0x15, 0xad
+            ]
+        );
+        // sha256_file (streaming) harus sama dengan sha256_bytes.
+        let dir = unique_test_dir("sha256file");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("data.bin");
+        std::fs::write(&path, b"abc").unwrap();
+        assert_eq!(sha256_file(&path), Some(sha256_bytes(b"abc")));
+        assert!(sha256_file(&dir.join("tidak-ada.bin")).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn ensure_extracted_writes_and_reuses_verified_copy() {
         let dir = std::env::temp_dir().join(format!(
             "nextplay-test-extract-{}",
@@ -1175,20 +1369,20 @@ mod tests {
                 .as_nanos()
         ));
         let bytes = b"DLL-PALSU-UNTUK-UJI-EKSTRAK";
-        let hash = fnv1a(bytes);
+        let hash = sha256_bytes(bytes);
         let len = bytes.len() as u64;
         // Tulis pertama kali.
-        let p1 = ensure_extracted(bytes, hash, len, &dir).expect("ekstrak pertama");
+        let p1 = ensure_extracted(bytes, &hash, len, &dir).expect("ekstrak pertama");
         assert_eq!(std::fs::read(&p1).unwrap(), bytes);
         // Panggilan kedua memakai ulang tanpa menulis ulang.
-        let p2 = ensure_extracted(bytes, hash, len, &dir).expect("ekstrak kedua");
+        let p2 = ensure_extracted(bytes, &hash, len, &dir).expect("ekstrak kedua");
         assert_eq!(p1, p2);
         // File rusak -> ditulis ulang dan terverifikasi lagi.
         std::fs::write(&p1, b"RUSAK").unwrap();
-        let p3 = ensure_extracted(bytes, hash, len, &dir).expect("ekstrak setelah rusak");
+        let p3 = ensure_extracted(bytes, &hash, len, &dir).expect("ekstrak setelah rusak");
         assert_eq!(std::fs::read(&p3).unwrap(), bytes);
         // Byte kosong / panjang 0 -> tidak ada ekstraksi.
-        assert!(ensure_extracted(b"", 0, 0, &dir).is_none());
+        assert!(ensure_extracted(b"", &[0u8; 32], 0, &dir).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1204,7 +1398,7 @@ mod tests {
         // Data terpotong -> dekompres gagal. (Satu byte terbalik di tengah
         // TIDAK selalu gagal tanpa checksum frame — zstd tanpa checksum
         // bisa menghasilkan output salah tanpa error; integritas
-        // ujung-ke-ujung dijamin oleh verifikasi hash FNV-1a di
+        // ujung-ke-ujung dijamin oleh verifikasi hash SHA-256 di
         // ensure_extracted_zstd, bukan oleh codec.)
         let mut truncated = compressed.clone();
         truncated.truncate(truncated.len() / 2);
@@ -1239,7 +1433,7 @@ mod tests {
         let start = Instant::now();
         let p1 = ensure_extracted_zstd(
             EMBEDDED_DLL_ZSTD,
-            crate::EMBEDDED_MPV_FNV,
+            &crate::EMBEDDED_MPV_SHA256,
             crate::EMBEDDED_MPV_LEN,
             &dir,
         )
@@ -1247,6 +1441,8 @@ mod tests {
         let first_secs = start.elapsed().as_secs_f64();
         let bytes = std::fs::read(&p1).unwrap();
         assert_eq!(bytes.len() as u64, crate::EMBEDDED_MPV_LEN);
+        assert_eq!(sha256_bytes(&bytes), crate::EMBEDDED_MPV_SHA256);
+        // FNV lama tetap cocok (nama folder cache masih memakainya).
         assert_eq!(fnv1a(&bytes), crate::EMBEDDED_MPV_FNV);
         eprintln!(
             "zstd: blob {} byte -> DLL {} byte dalam {:.2} dtk (start pertama)",
@@ -1258,7 +1454,7 @@ mod tests {
         let start2 = Instant::now();
         let p2 = ensure_extracted_zstd(
             EMBEDDED_DLL_ZSTD,
-            crate::EMBEDDED_MPV_FNV,
+            &crate::EMBEDDED_MPV_SHA256,
             crate::EMBEDDED_MPV_LEN,
             &dir,
         )
@@ -1273,14 +1469,14 @@ mod tests {
         std::fs::write(&p1, b"RUSAK").unwrap();
         let p3 = ensure_extracted_zstd(
             EMBEDDED_DLL_ZSTD,
-            crate::EMBEDDED_MPV_FNV,
+            &crate::EMBEDDED_MPV_SHA256,
             crate::EMBEDDED_MPV_LEN,
             &dir,
         )
         .expect("dekompres ulang setelah rusak");
         assert_eq!(std::fs::read(&p3).unwrap().len() as u64, crate::EMBEDDED_MPV_LEN);
         // Blob kosong -> tidak ada ekstraksi.
-        assert!(ensure_extracted_zstd(b"", 0, 0, &dir).is_none());
+        assert!(ensure_extracted_zstd(b"", &[0u8; 32], 0, &dir).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1308,23 +1504,92 @@ mod tests {
         let dir = unique_test_dir("verify");
         let _ = std::fs::create_dir_all(&dir);
         let bytes = b"DLL-PALSU-UNTUK-UJI-VERIFIKASI";
-        let hash = fnv1a(bytes);
+        let hash = sha256_bytes(bytes);
         let len = bytes.len() as u64;
         let path = dir.join("libmpv-2.dll");
         std::fs::write(&path, bytes).unwrap();
-        assert!(verify_dll_file(&path, hash, len));
+        assert!(verify_dll_file(&path, &hash, len));
         // Isi rusak -> ditolak.
         std::fs::write(&path, b"RUSAK").unwrap();
-        assert!(!verify_dll_file(&path, hash, len));
+        assert!(!verify_dll_file(&path, &hash, len));
         // Panjang salah -> ditolak.
         std::fs::write(&path, bytes).unwrap();
-        assert!(!verify_dll_file(&path, hash, len + 1));
+        assert!(!verify_dll_file(&path, &hash, len + 1));
         // Hash salah -> ditolak.
-        assert!(!verify_dll_file(&path, hash ^ 1, len));
-        // File tidak ada -> ditolak; panjang 0 -> ditolak.
-        assert!(!verify_dll_file(&dir.join("tidak-ada.dll"), hash, len));
-        assert!(!verify_dll_file(&path, hash, 0));
+        let mut wrong = hash;
+        wrong[0] ^= 1;
+        assert!(!verify_dll_file(&path, &wrong, len));
+        // File tidak ada -> ditolak; panjang 0 -> ditolak; hash nol -> ditolak.
+        assert!(!verify_dll_file(&dir.join("tidak-ada.dll"), &hash, len));
+        assert!(!verify_dll_file(&path, &hash, 0));
+        assert!(!verify_dll_file(&path, &[0u8; 32], len));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_dll_file_rejects_single_byte_flip_same_length() {
+        // Inti PR #6: FNV-1a lama tidak cukup — satu byte yang diubah
+        // dengan panjang sama HARUS gagal verifikasi SHA-256. (FNV-1a
+        // juga akan menangkap ini, tapi SHA-256 yang menjamin tidak ada
+        // tabrakan yang dibuat sengaja.)
+        let dir = unique_test_dir("verify-flip");
+        let _ = std::fs::create_dir_all(&dir);
+        let mut bytes = b"DLL-PALSU-UNTUK-UJI-SATU-BYTE-BERUBAH".to_vec();
+        let hash = sha256_bytes(&bytes);
+        let len = bytes.len() as u64;
+        let path = dir.join("libmpv-2.dll");
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(verify_dll_file(&path, &hash, len));
+        // Ubah SATU byte di tengah, panjang tetap sama.
+        let mid = bytes.len() / 2;
+        bytes[mid] ^= 0x01;
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), len);
+        assert!(!verify_dll_file(&path, &hash, len));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verified_manual_dll_rejects_wrong_hash() {
+        // Logika pemilihan kandidat DLL manual: file di mpv/ atau di
+        // samping exe dengan hash salah HARUS ditolak (None) — tidak
+        // pernah sampai ke Library::new. Build ini (exe kecil, tanpa
+        // DLL tertanam) memakai identitas unduhan; file dummy apa pun
+        // pasti hash-nya salah terhadap identitas itu.
+        let dir = unique_test_dir("manual-dll");
+        let mpv_dir = dir.join("mpv");
+        let _ = std::fs::create_dir_all(&mpv_dir);
+        // mpv/libmpv-2.dll palsu.
+        std::fs::write(mpv_dir.join("libmpv-2.dll"), b"DLL-PALSU-DI-FOLDER-MPV").unwrap();
+        assert!(verified_manual_dll(&dir).is_none());
+        // libmpv-2.dll palsu di samping exe.
+        let _ = std::fs::remove_file(mpv_dir.join("libmpv-2.dll"));
+        std::fs::write(dir.join("libmpv-2.dll"), b"DLL-PALSU-DI-SAMPING-EXE").unwrap();
+        assert!(verified_manual_dll(&dir).is_none());
+        // Tidak ada kandidat sama sekali -> None.
+        let _ = std::fs::remove_file(dir.join("libmpv-2.dll"));
+        assert!(verified_manual_dll(&dir).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn download_dll_zst_cancelled_before_first_request() {
+        // is_cancelled() dicek SEBELUM request pertama: pemutar yang
+        // ditutup sebelum unduhan mulai tidak boleh memulai request
+        // sama sekali (tanpa jaringan pun harus Cancelled, bukan Failed).
+        let cache_dir = dll_cache_dir(crate::MPV_DOWNLOAD_FNV);
+        let _ = std::fs::remove_dir_all(&cache_dir);
+        let result = download_dll_zst(
+            &["http://127.0.0.1:9/libmpv-2.dll.zst"],
+            crate::MPV_DOWNLOAD_FNV,
+            &crate::MPV_DOWNLOAD_SHA256,
+            crate::MPV_DOWNLOAD_LEN,
+            &|_, _| {},
+            &|| true,
+        );
+        assert!(matches!(result, Err(DownloadError::Cancelled)));
+        assert!(!cache_dir.join("libmpv-2.dll.zst.tmp").exists());
+        let _ = std::fs::remove_dir_all(&cache_dir);
     }
 
     #[test]
@@ -1340,18 +1605,24 @@ mod tests {
     fn cached_dll_path_round_trip() {
         let bytes = b"DLL-CACHE-UJI";
         let len = bytes.len() as u64;
-        let hash = fnv1a(bytes);
-        let dir = dll_cache_dir(hash);
+        let hash = sha256_bytes(bytes);
+        let fnv = fnv1a(bytes);
+        let dir = dll_cache_dir(fnv);
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join("libmpv-2.dll");
-        assert!(cached_dll_path(hash, len).is_none());
+        assert!(cached_dll_path(fnv, &hash, len).is_none());
         std::fs::write(&path, bytes).unwrap();
-        assert_eq!(cached_dll_path(hash, len), Some(path.clone()));
+        assert_eq!(cached_dll_path(fnv, &hash, len), Some(path.clone()));
         // Isi rusak -> cache dianggap kosong.
         std::fs::write(&path, b"RUSAK").unwrap();
-        assert!(cached_dll_path(hash, len).is_none());
+        assert!(cached_dll_path(fnv, &hash, len).is_none());
+        // Hash SHA-256 salah (isi benar, ekspektasi salah) -> kosong.
+        std::fs::write(&path, bytes).unwrap();
+        let mut wrong = hash;
+        wrong[31] ^= 1;
+        assert!(cached_dll_path(fnv, &wrong, len).is_none());
         // Konstanta kosong -> tidak ada cache.
-        assert!(cached_dll_path(0, 0).is_none());
+        assert!(cached_dll_path(0, &[0u8; 32], 0).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1362,23 +1633,25 @@ mod tests {
         let dir = unique_test_dir("zstfile");
         let _ = std::fs::create_dir_all(&dir);
         let payload = b"DLL-PALSU-DARI-FILE-ZST-".repeat(200);
-        let hash = fnv1a(&payload);
+        let hash = sha256_bytes(&payload);
         let len = payload.len() as u64;
         let compressed = zstd::bulk::compress(&payload, 19).expect("kompres");
         let zst_path = dir.join("libmpv-2.dll.zst");
         std::fs::write(&zst_path, &compressed).unwrap();
         let out_dir = dir.join("cache");
-        let p = extract_zst_file(&zst_path, hash, len, &out_dir).expect("ekstrak");
+        let p = extract_zst_file(&zst_path, &hash, len, &out_dir).expect("ekstrak");
         assert_eq!(std::fs::read(&p).unwrap(), payload);
         // Hash salah -> ekstraksi gagal dan tidak ada file hasil.
+        let mut wrong = hash;
+        wrong[0] ^= 1;
         let out_dir2 = dir.join("cache-salah-hash");
-        assert!(extract_zst_file(&zst_path, hash ^ 1, len, &out_dir2).is_none());
+        assert!(extract_zst_file(&zst_path, &wrong, len, &out_dir2).is_none());
         assert!(!out_dir2.join("libmpv-2.dll").exists());
         // File .zst rusak -> gagal (pakai cache kosong yang baru, supaya
         // tidak tertolong oleh DLL valid dari ekstraksi sebelumnya).
         std::fs::write(&zst_path, b"bukan-zstd").unwrap();
         let out_dir3 = dir.join("cache-rusak");
-        assert!(extract_zst_file(&zst_path, hash, len, &out_dir3).is_none());
+        assert!(extract_zst_file(&zst_path, &hash, len, &out_dir3).is_none());
         assert!(!out_dir3.join("libmpv-2.dll").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1398,6 +1671,7 @@ mod tests {
         let outcome = download_dll_zst(
             crate::MPV_DOWNLOAD_URLS,
             crate::MPV_DOWNLOAD_FNV,
+            &crate::MPV_DOWNLOAD_SHA256,
             crate::MPV_DOWNLOAD_LEN,
             &|downloaded, total| {
                 if let Some(t) = total {
@@ -1410,6 +1684,7 @@ mod tests {
         assert_eq!(outcome.downloaded_bytes, 38_460_608);
         let bytes = std::fs::read(&outcome.path).unwrap();
         assert_eq!(bytes.len() as u64, crate::MPV_DOWNLOAD_LEN);
+        assert_eq!(sha256_bytes(&bytes), crate::MPV_DOWNLOAD_SHA256);
         assert_eq!(fnv1a(&bytes), crate::MPV_DOWNLOAD_FNV);
         // File .zst sementara harus sudah dibersihkan.
         assert!(!cache_dir.join("libmpv-2.dll.zst.tmp").exists());
@@ -1417,6 +1692,7 @@ mod tests {
         let again = download_dll_zst(
             crate::MPV_DOWNLOAD_URLS,
             crate::MPV_DOWNLOAD_FNV,
+            &crate::MPV_DOWNLOAD_SHA256,
             crate::MPV_DOWNLOAD_LEN,
             &|_, _| {},
             &|| false,
@@ -1428,7 +1704,8 @@ mod tests {
     }
 
     /// Fallback mirror: URL pertama mati (port tertutup -> send error),
-    /// URL kedua (custom domain dl.nextplay.my.id) live. Membuktikan
+    /// URL kedua (R2 publik — MPV_DOWNLOAD_URLS[1] setelah urutan mirror
+    /// dibalik di PR #6: [dl.nextplay.my.id, r2]) live. Membuktikan
     /// loop mirror bekerja ujung-ke-ujung — persis jalur yang dipakai
     /// user yang jaringannya mencegat `*.r2.dev`.
     /// Dijalankan eksplisit (`cargo test --release
@@ -1445,6 +1722,7 @@ mod tests {
         let outcome = download_dll_zst(
             &urls,
             crate::MPV_DOWNLOAD_FNV,
+            &crate::MPV_DOWNLOAD_SHA256,
             crate::MPV_DOWNLOAD_LEN,
             &|_, _| {},
             &|| false,
@@ -1453,6 +1731,7 @@ mod tests {
         assert_eq!(outcome.downloaded_bytes, 38_460_608);
         let bytes = std::fs::read(&outcome.path).unwrap();
         assert_eq!(bytes.len() as u64, crate::MPV_DOWNLOAD_LEN);
+        assert_eq!(sha256_bytes(&bytes), crate::MPV_DOWNLOAD_SHA256);
         assert_eq!(fnv1a(&bytes), crate::MPV_DOWNLOAD_FNV);
         let _ = std::fs::remove_dir_all(&cache_dir);
     }

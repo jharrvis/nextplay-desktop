@@ -8,9 +8,13 @@
 //      exe tetap diprioritaskan saat runtime (rotasi key tanpa rebuild).
 //      Obfuskasi ini BUKAN perlindungan kriptografis — hanya menyembunyikan
 //      key dari pandangan biasa; exe yang dibagikan tetap bisa dibedah.
-//   2. Hash FNV-1a + panjang `mpv/libmpv-2.dll` — dipakai runtime untuk
-//      memverifikasi DLL hasil ekstrak dari binary (bila belum ada atau
-//      berbeda, ekstrak ulang).
+//   2. Hash SHA-256 + panjang `mpv/libmpv-2.dll` — dipakai runtime
+//      untuk memverifikasi DLL hasil ekstrak dari binary (bila belum
+//      ada atau berbeda, ekstrak ulang). SHA-256 menggantikan FNV-1a
+//      sebagai verifikasi keamanan (FNV-1a bukan fungsi hash
+//      kriptografis — tabrakan bisa dibuat sengaja); FNV-1a hanya
+//      dipertahankan untuk NAMA folder cache (`mpv-<fnv:016x>`) supaya
+//      cache lama tetap dipakai ulang tanpa unduh ulang.
 //   3. DLL terkompres (zstd level 19) ditulis ke OUT_DIR/libmpv-2.dll.zst
 //      dan ditanam ke binary lewat `include_bytes!` di src/mpv.rs — BUKAN
 //      DLL mentah. Ukuran terukur (2026-12-06): DLL 123.031.552 byte
@@ -26,9 +30,12 @@
 //      itu; bila tidak ada, dipakai nilai terverifikasi di bawah —
 //      file .zst di URL itu terverifikasi 2026-12-09: 38.460.608 byte,
 //      SHA-256 9902b9fb1b71b9f062936fd43c3622f82743e9a3e07b46cd494a92ab299d8373,
-//      dekompres -> DLL 123.031.552 byte, FNV-1a 0xd14b86e931341798.
+//      dekompres -> DLL 123.031.552 byte, FNV-1a 0xd14b86e931341798,
+//      SHA-256 c9df787df3da482524d5156819b5dbd348fc7daa9b93f2d35f5dad234b1eb1ea
+//      (dihitung ulang dari DLL asli 2026-12-11; FNV + panjang cocok).
 //      JANGAN menebak angka ini — bila DLL di-host berubah, ukur ulang
-//      dan perbarui ketiga nilai sekaligus (URL + FNV + panjang).
+//      dan perbarui semua nilai sekaligus (URL + SHA-256 + FNV +
+//      panjang + SHA-256 .zst).
 //
 // build.rs TIDAK PERNAH mencetak nilai key (atau potongannya) ke stdout.
 // Bila file key tidak ada / kosong saat build, konstanta tertanam kosong
@@ -42,16 +49,30 @@ use std::path::{Path, PathBuf};
 /// sama; unit test `embedded_test_vector_round_trips` menangkap bila drift.
 const KEYSTREAM: &[u8] = b"NextPlayDesktopObfuscation2026";
 
-/// Daftar mirror unduhan DLL (dicoba berurutan). Mirror pertama R2 publik;
-/// mirror kedua custom domain di bucket R2 yang sama — untuk jaringan yang
-/// memblokir / mencegat sertifikat `*.r2.dev` (kasus user 2026-12-11:
-/// NET::ERR_CERT_COMMON_NAME_INVALID di jaringan user).
+/// Daftar mirror unduhan DLL (dicoba berurutan). Mirror pertama custom
+/// domain di bucket R2 yang sama; mirror kedua R2 publik — urutan ini
+/// dibalik dari sebelumnya (2026-12-11, PR #6) karena jaringan user
+/// mencegat sertifikat `*.r2.dev` (NET::ERR_CERT_COMMON_NAME_INVALID),
+/// sementara dl.nextplay.my.id lolos.
 const MPV_DOWNLOAD_URLS: &[&str] = &[
-    "https://pub-f60d397782494b2daf5adc841d1c40f3.r2.dev/libmpv-2.dll.zst",
     "https://dl.nextplay.my.id/libmpv-2.dll.zst",
+    "https://pub-f60d397782494b2daf5adc841d1c40f3.r2.dev/libmpv-2.dll.zst",
 ];
 const MPV_DOWNLOAD_FNV: u64 = 0xd14b86e931341798;
 const MPV_DOWNLOAD_LEN: u64 = 123031552;
+/// SHA-256 DLL hasil dekompres (123.031.552 byte) — terverifikasi
+/// 2026-12-11 dari DLL asli (FNV + panjang cocok).
+const MPV_DOWNLOAD_SHA256: [u8; 32] = [
+    201, 223, 120, 125, 243, 218, 72, 37, 36, 213, 21, 104, 25, 181, 219, 211, 72, 252, 125, 170,
+    155, 147, 242, 211, 95, 93, 173, 35, 75, 30, 177, 234,
+];
+/// SHA-256 file .zst hasil unduhan (38.460.608 byte) — terverifikasi
+/// 2026-12-09; dipakai runtime untuk memverifikasi arsip sebelum
+/// dekompres (lapisan kedua setelah SHA-256 DLL hasil dekompres).
+const MPV_DOWNLOAD_ZST_SHA256: [u8; 32] = [
+    153, 2, 185, 251, 27, 113, 185, 240, 98, 147, 111, 212, 60, 54, 34, 248, 39, 67, 233, 163,
+    224, 123, 70, 205, 73, 74, 146, 171, 41, 157, 131, 115,
+];
 
 fn obfuscate(data: &[u8]) -> Vec<u8> {
     data.iter()
@@ -74,6 +95,18 @@ fn fnv1a(data: &[u8]) -> u64 {
 
 fn rust_array(bytes: &[u8]) -> String {
     let mut s = String::from("&[");
+    for (i, b) in bytes.iter().enumerate() {
+        if i > 0 {
+            s.push_str(", ");
+        }
+        s.push_str(&b.to_string());
+    }
+    s.push(']');
+    s
+}
+
+fn rust_u8_array32(bytes: &[u8; 32]) -> String {
+    let mut s = String::from("[");
     for (i, b) in bytes.iter().enumerate() {
         if i > 0 {
             s.push_str(", ");
@@ -113,9 +146,14 @@ fn main() {
     //    tidak ada, konstanta unduhan memakai nilai terverifikasi
     //    MPV_DOWNLOAD_* di atas (exe kecil mengunduh DLL yang sama).
     let dll_path = manifest.join("mpv").join("libmpv-2.dll");
-    let (dll_fnv, dll_len, dll_zstd_len, dl_fnv, dl_len) = match fs::read(&dll_path) {
+    let (dll_fnv, dll_sha256, dll_len, dll_zstd_len, dl_fnv, dl_sha256, dl_len) =
+        match fs::read(&dll_path) {
         Ok(bytes) => {
             let fnv = fnv1a(&bytes);
+            // SHA-256 dihitung dari byte yang sama yang dikompres —
+            // satu sumber kebenaran untuk konstanta tertanam + unduhan.
+            use sha2::{Digest, Sha256};
+            let sha256: [u8; 32] = Sha256::digest(&bytes).into();
             let len = bytes.len() as u64;
             // Kompres sekali saat build (rerun-if-changed di atas menjaga
             // agar ini hanya jalan bila DLL berubah; ~75 dtk untuk 123 MB).
@@ -134,12 +172,20 @@ fn main() {
                 "build.rs: libmpv-2.dll {} byte -> zstd level 19 = {} byte",
                 len, zstd_len
             );
-            (fnv, len, zstd_len, fnv, len)
+            (fnv, sha256, len, zstd_len, fnv, sha256, len)
         }
         Err(_) => {
             let out_dir = std::env::var("OUT_DIR").unwrap();
             fs::write(Path::new(&out_dir).join("libmpv-2.dll.zst"), b"").unwrap();
-            (0u64, 0u64, 0u64, MPV_DOWNLOAD_FNV, MPV_DOWNLOAD_LEN)
+            (
+                0u64,
+                [0u8; 32],
+                0u64,
+                0u64,
+                MPV_DOWNLOAD_FNV,
+                MPV_DOWNLOAD_SHA256,
+                MPV_DOWNLOAD_LEN,
+            )
         }
     };
 
@@ -150,14 +196,18 @@ fn main() {
          pub const EMBEDDED_KEY_TEST_VECTOR_OBF: &[u8] = {};\n\
          pub const EMBEDDED_KEY_TEST_VECTOR_PLAIN: &[u8] = b\"NEXTPLAY-TEST-VECTOR\";\n\
          pub const EMBEDDED_MPV_FNV: u64 = {};\n\
+         pub const EMBEDDED_MPV_SHA256: [u8; 32] = {};\n\
          pub const EMBEDDED_MPV_LEN: u64 = {};\n\
          pub const EMBEDDED_MPV_ZSTD_LEN: u64 = {};\n\
          pub const MPV_DOWNLOAD_URLS: &[&str] = &[{}];\n\
          pub const MPV_DOWNLOAD_FNV: u64 = {};\n\
-         pub const MPV_DOWNLOAD_LEN: u64 = {};\n",
+         pub const MPV_DOWNLOAD_SHA256: [u8; 32] = {};\n\
+         pub const MPV_DOWNLOAD_LEN: u64 = {};\n\
+         pub const MPV_DOWNLOAD_ZST_SHA256: [u8; 32] = {};\n",
         rust_array(&key_obf),
         rust_array(&test_obf),
         dll_fnv,
+        rust_u8_array32(&dll_sha256),
         dll_len,
         dll_zstd_len,
         MPV_DOWNLOAD_URLS
@@ -166,7 +216,9 @@ fn main() {
             .collect::<Vec<_>>()
             .join(", "),
         dl_fnv,
+        rust_u8_array32(&dl_sha256),
         dl_len,
+        rust_u8_array32(&MPV_DOWNLOAD_ZST_SHA256),
     );
     let out_dir = std::env::var("OUT_DIR").unwrap();
     fs::write(Path::new(&out_dir).join("embedded.rs"), out).unwrap();
