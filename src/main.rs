@@ -97,6 +97,7 @@ slint::slint! {
         is_favorite: bool,
         episodes_count: int,
         cover_url: string,     // URL cover lengkap (kosong bila tidak ada)
+        backdrop_url: string,  // URL backdrop 16:9 film (kosong bila tidak ada)
         maturity: string,      // "16+", "18+", atau "" (untuk age-gate)
         provider: string,      // Nama provider (ReelShort, DramaBox, ...)
     }
@@ -154,7 +155,7 @@ slint::slint! {
 
         property <bool> is-short: item.category == "Short Drama";
         width: 195px;
-        height: 330px;
+        height: 318px;
         border-radius: 12px;
         background: touch.has-hover ? #1E222B : #161920;
         border-width: 1px;
@@ -177,30 +178,12 @@ slint::slint! {
                 background: item.accent_color;
                 clip: true;
 
-                // Bingkai visual rasio vertikal 9:16 khusus kategori Short Drama
-                // (cover asli di dalamnya; warna flat tetap tampil saat cover belum termuat)
-                if (is-short) : Rectangle {
-                    x: (parent.width - 128px) / 2;
-                    y: 0;
-                    width: 128px;
-                    height: 228px;
-                    background: item.accent_color.brighter(0.18);
-                    border-width: 1px;
-                    border-color: #FFFFFF26;
-                    clip: true;
-
-                    if (cover.width > 0) : Image {
-                        x: 0;
-                        y: 0;
-                        width: 100%;
-                        height: 100%;
-                        source: cover;
-                        image-fit: ImageFit.cover;
-                    }
-                }
-
-                // Cover asli untuk Drama Series & Movie (mengisi seluruh area poster)
-                if (!is-short && cover.width > 0) : Image {
+                // Poster utuh mengisi seluruh area poster untuk semua
+                // kategori (Short Drama / Drama Series / Movie sama):
+                // satu komponen kartu bersama di daftar, rail beranda,
+                // dan semua rekomendasi. Warna flat tampil saat cover
+                // belum termuat.
+                if (cover.width > 0) : Image {
                     x: 0;
                     y: 0;
                     width: 100%;
@@ -317,7 +300,11 @@ slint::slint! {
                     color: #F9FAFB;
                     font-size: 13px;
                     font-weight: 600;
-                    overflow: elide;
+                    // Judul utuh sampai 2 baris (tinggi tetap agar
+                    // semua kartu sejajar); tanpa elide agar tidak
+                    // terpotong sebaris.
+                    height: 34px;
+                    wrap: word-wrap;
                 }
                 Text {
                     text: item.year == "" ? (is-short ? "Vertikal Short" : "HD Widescreen") : item.year + " | " + (is-short ? "Vertikal Short" : "HD Widescreen");
@@ -1176,114 +1163,7 @@ slint::slint! {
         }
     }
 
-    // Kartu rekomendasi 16/10 (mockup): cover film; judul muncul saat hover.
-    component FilmRecCard inherits Rectangle {
-        in property <MediaItem> item;
-        in property <image> cover;
-        callback clicked;
 
-        height: self.width * 10 / 16;
-        border-radius: 12px;
-        background: item.accent_color;
-        border-width: 1px;
-        border-color: #FFFFFF1A;
-        clip: true;
-
-        if (cover.width > 0) : Image {
-            x: 0;
-            y: 0;
-            width: 100%;
-            height: 100%;
-            source: cover;
-            image-fit: ImageFit.cover;
-        }
-
-        if (touch.has-hover) : Rectangle {
-            x: 0;
-            y: 0;
-            width: 100%;
-            height: 100%;
-            background: @linear-gradient(0deg, #000000B3 0%, transparent 70%);
-
-            Text {
-                text: item.title;
-                color: #FFFFFF;
-                font-size: 12px;
-                font-weight: 700;
-                font-family: "Plus Jakarta Sans";
-                x: 10px;
-                y: parent.height - 28px;
-                width: parent.width - 20px;
-                overflow: elide;
-            }
-        }
-
-        touch := TouchArea {
-            mouse-cursor: pointer;
-            clicked => { root.clicked(); }
-        }
-    }
-
-    // Header seksi rekomendasi film (mockup): bilah rose + judul + "Lihat Semua →".
-    // Dibungkus komponen: TouchArea inline di blok detail film tidak menerima
-    // klik (teruji — lingkaran panah inline pun hanya merespons ~20x20 kiri-atas),
-    // sementara struktur identik sebagai komponen hit-test-nya jalan.
-    component FilmRecHeader inherits HorizontalLayout {
-        in property <string> title;
-        callback see-all();
-
-        spacing: 10px;
-
-        Rectangle {
-            width: 4px;
-            height: 16px;
-            border-radius: 2px;
-            background: #F43F5E;
-        }
-        Text {
-            text: root.title;
-            color: #FFFFFF;
-            font-size: 16px;
-            font-weight: 700;
-            font-family: "Plus Jakarta Sans";
-            vertical-alignment: center;
-        }
-        Rectangle { horizontal-stretch: 1; }
-        Rectangle {
-            // Lebar tetap (teks 12px ~72px + ikon 14px + spasi): mengikat lebar ke
-            // preferred-width teks sempat membuat TouchArea tak ter-hit-test.
-            width: 100px;
-            height: 20px;
-
-            HorizontalLayout {
-                spacing: 4px;
-                Text {
-                    text: "Lihat Semua";
-                    color: #9CA3AF;
-                    font-size: 12px;
-                    font-weight: 500;
-                    font-family: "Plus Jakarta Sans";
-                    vertical-alignment: center;
-                }
-                VerticalLayout {
-                    alignment: center;
-                    Icon {
-                        source: @image-url("assets/icons/arrow-right.svg");
-                        tint: #9CA3AF;
-                        width: 14px;
-                        height: 14px;
-                    }
-                }
-            }
-
-            TouchArea {
-                width: 100%;
-                height: 100%;
-                mouse-cursor: pointer;
-                clicked => { root.see-all(); }
-            }
-        }
-    }
 
     // Tombol lingkaran 36px di bar atas hero (mockup: kembali, lonceng, gear).
     component HeroCircleButton inherits Rectangle {
@@ -1418,7 +1298,12 @@ slint::slint! {
             padding-right: 12px;
             spacing: 10px;
 
-            Rectangle {
+            // Chip ikon di tengah vertikal baris (tanpa pembungkus ini
+            // chip menempel di atas dan teks/check ikut melayang).
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 0;
+                Rectangle {
                 width: 32px;
                 height: 32px;
                 border-radius: 8px;
@@ -1435,10 +1320,10 @@ slint::slint! {
                             height: 13px;
                         }
                         if (!root.episode.locked && root.active) : Icon {
-                            source: @image-url("assets/icons/play.svg");
+                            source: @image-url("assets/icons/play-filled.svg");
                             tint: #FFFFFF;
-                            width: 13px;
-                            height: 13px;
+                            width: 14px;
+                            height: 14px;
                         }
                         if (!root.episode.locked && !root.active) : Text {
                             text: root.episode.number;
@@ -1450,9 +1335,11 @@ slint::slint! {
                         }
                     }
                 }
+                }
             }
 
             VerticalLayout {
+                alignment: center;
                 spacing: 2px;
                 Text {
                     text: root.episode.title;
@@ -1470,18 +1357,23 @@ slint::slint! {
 
             Rectangle { horizontal-stretch: 1; }
 
-            if (root.episode.locked) : Text {
-                text: "Login";
-                color: root.active ? #FFFFFF : #F87171;
-                font-size: 10px;
-                font-weight: 700;
-                vertical-alignment: center;
-            }
-            if (root.active) : Icon {
-                source: @image-url("assets/icons/check.svg");
-                tint: #FFFFFF;
-                width: 14px;
-                height: 14px;
+            // Check / label Login sejajar tengah-kanan baris.
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 0;
+                if (root.episode.locked) : Text {
+                    text: "Login";
+                    color: root.active ? #FFFFFF : #F87171;
+                    font-size: 10px;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
+                if (root.active) : Icon {
+                    source: @image-url("assets/icons/check.svg");
+                    tint: #FFFFFF;
+                    width: 16px;
+                    height: 16px;
+                }
             }
         }
     }
@@ -1529,6 +1421,7 @@ slint::slint! {
             }
 
             VerticalLayout {
+                alignment: center;
                 spacing: 2px;
                 Text {
                     text: root.episode.title;
@@ -1786,9 +1679,16 @@ slint::slint! {
 
         if (root.items.length > 0) : HorizontalLayout {
             spacing: 12px;
+            // Tinggi rail = kartu utuh (318px) + ruang scrollbar.
+            // Tanpa tinggi eksplisit ScrollView mengecil ke tinggi
+            // panah (~36px) dan poster terpotong hanya seiris.
+            height: 330px;
 
-            // Panah geser kiri
-            Rectangle {
+            // Panah geser kiri (tengah vertikal rail)
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 0;
+                Rectangle {
                 width: 36px;
                 height: 36px;
                 border-radius: 18px;
@@ -1809,10 +1709,12 @@ slint::slint! {
                     x: 10px;
                     y: 10px;
                 }
+                }
             }
 
             rail_scroll := ScrollView {
                 horizontal-stretch: 1;
+                height: 330px;
                 content-x: 0px;
 
                 HorizontalLayout {
@@ -1831,8 +1733,11 @@ slint::slint! {
                 }
             }
 
-            // Panah geser kanan
-            Rectangle {
+            // Panah geser kanan (tengah vertikal rail)
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 0;
+                Rectangle {
                 width: 36px;
                 height: 36px;
                 border-radius: 18px;
@@ -1852,6 +1757,7 @@ slint::slint! {
                     height: 15px;
                     x: 10px;
                     y: 10px;
+                }
                 }
             }
         }
@@ -2262,6 +2168,8 @@ slint::slint! {
         // Model cover paralel dengan `items` (baris ke-i = cover item ke-i).
         in-out property <[image]> covers;
         in-out property <image> selected-cover;
+        // Backdrop 16:9 film terpilih (hero detail film); kosong = fallback cover.
+        in-out property <image> selected-backdrop;
         // Apakah episode aktif bisa diputar di aplikasi (ada stream URL).
         in-out property <bool> selected-can-play-in-app: false;
         // Filter genre + sort (label tampil; nilai query dipetakan di Rust).
@@ -2348,7 +2256,6 @@ slint::slint! {
         in-out property <bool> film-hero-locked: false;
         in-out property <bool> show-notifications: false;
         in-out property <bool> show-settings: false;
-        in-out property <int> rec-offset: 0;
         // Rekomendasi (detail + tonton)
         in-out property <[MediaItem]> related-items;
         in-out property <[image]> related-covers;
@@ -3114,6 +3021,7 @@ slint::slint! {
                                     font-size: 12px;
                                 }
                                 if (root.viral-items.length > 0) : ScrollView {
+                                    height: 188px;
                                     HorizontalLayout {
                                         spacing: 16px;
                                         for v[i] in root.viral-items : ViralCard {
@@ -3199,6 +3107,7 @@ slint::slint! {
                                     }
                                 }
                                 ScrollView {
+                                    height: 188px;
                                     HorizontalLayout {
                                         spacing: 16px;
                                         for h[i] in root.history-items : HistoryCard {
@@ -3537,6 +3446,7 @@ slint::slint! {
                             // API live. Pill 4K/HD mockup SENGAJA tidak ada: tidak ada field
                             // kualitas di API dan website pun tidak menampilkannya (spec §2.1).
                             if (!root.detail-loading && root.detail-kind == "film") : VerticalLayout {
+                                width: 100%;
                                 spacing: 0px;
 
                                 // HERO (min-h 450px): backdrop cover + overlay kiri + overlay bawah.
@@ -3546,8 +3456,20 @@ slint::slint! {
                                     border-radius: 16px;
                                     clip: true;
 
-                                    // Backdrop: cover film (film tidak punya banner_local).
-                                    if (root.selected-cover.width > 0) : Image {
+                                    // Background hero: backdrop film (backdrop_url
+                                    // API, /api/media/backdrops/...) bila ada;
+                                    // fallback cover seperti sebelumnya bila
+                                    // film tidak punya backdrop. Gradien overlay
+                                    // di bawah tetap agar judul+tombol terbaca.
+                                    if (root.selected-backdrop.width > 0) : Image {
+                                        x: 0;
+                                        y: 0;
+                                        width: 100%;
+                                        height: 100%;
+                                        source: root.selected-backdrop;
+                                        image-fit: ImageFit.cover;
+                                    }
+                                    if (root.selected-backdrop.width == 0 && root.selected-cover.width > 0) : Image {
                                         x: 0;
                                         y: 0;
                                         width: 100%;
@@ -4126,69 +4048,30 @@ slint::slint! {
                                     }
                                 }
 
-                                // Rekomendasi (mockup): grid 6 kartu 16/10 + "Lihat Semua →" + panah geser.
+                                // Rekomendasi: RailSection + MediaCard yang sama
+                                // dengan beranda / tonton / detail drama-drakor
+                                // (poster utuh + badge tipe + hati + judul +
+                                // meta/rating), bukan kartu 16/10 terpisah.
                                 if (root.related-items.length > 0) : VerticalLayout {
-                                    spacing: 16px;
+                                    spacing: 0px;
                                     padding-top: 20px;
                                     padding-bottom: 8px;
 
-                                    FilmRecHeader {
+                                    RailSection {
                                         title: "Rekomendasi untuk Anda";
-                                        see-all => { root.film-rec-see-all(); }
-                                    }
-
-                                    HorizontalLayout {
-                                        spacing: 16px;
-
-                                        // Strip horizontal (pola RailSection): 6 kartu
-                                        // 16/10 selebar viewport; panah menggeser
-                                        // satu halaman (6 berikut / kembali ke awal).
-                                        rec-scroll := ScrollView {
-                                            horizontal-stretch: 1;
-                                            // Tinggi eksplisit: tanpa ini ScrollView mengecil
-                                            // ke tinggi panah (~36px) dan kartu 16/10 terpotong
-                                            // (preferred-height konten tak ter-resolve karena
-                                            // tinggi kartu diturunkan dari lebar viewport).
-                                            height: (self.width - 5 * 16px) / 6 * 10 / 16;
-                                            content-x: 0px;
-
-                                            HorizontalLayout {
-                                                spacing: 16px;
-                                                for rec[i] in root.related-items : FilmRecCard {
-                                                    width: (rec-scroll.width - 5 * 16px) / 6;
-                                                    item: rec;
-                                                    cover: root.related-covers[i];
-                                                    clicked => { root.open-detail(rec.id); }
-                                                }
-                                            }
+                                        action_label: "Lihat Semua ›";
+                                        items: root.related-items;
+                                        covers: root.related-covers;
+                                        see_all => { root.film-rec-see-all(); }
+                                        item_selected(clicked-item, clicked-cover) => {
+                                            root.open-detail(clicked-item.id);
                                         }
-
-                                        // Panah kanan: geser 6 berikut / kembali ke awal.
-                                        // HeroCircleButton (komponen yang sama dengan tombol
-                                        // lonceng/gear yang teruji): versi inline sebelumnya
-                                        // hanya merespons klik di ~20x20 kiri-atas lingkaran.
-                                        // Panah di tengah vertikal strip (tanpa pembungkus
-                                        // ini HorizontalLayout menaruhnya di atas).
-                                        if (root.related-items.length > 6) : VerticalLayout {
-                                            alignment: center;
-                                            HeroCircleButton {
-                                                // Ikon menunjukkan arah: › ke halaman 2, ‹ kembali ke awal.
-                                                icon: root.rec-offset == 0 ? @image-url("assets/icons/chevron-right.svg") : @image-url("assets/icons/chevron-left.svg");
-                                                icon-tint: #FFFFFF;
-                                                clicked => {
-                                                    root.rec-offset = root.rec-offset == 0 ? 1 : 0;
-                                                    // content-x ScrollView NEGATIF saat digeser
-                                                    // ke kanan (terikat dua-arah ke nilai ScrollBar
-                                                    // yang dijepit ke [-maximum, 0]); nilai positif
-                                                    // dijepit kembali ke 0 sehingga strip tak bergerak.
-                                                    rec-scroll.content-x = root.rec-offset == 0 ? 0px : -rec-scroll.visible-width;
-                                                }
-                                            }
-                                        }
+                                        item_toggle_fav(id) => { root.toggle-favorite(id); }
                                     }
                                 }
                             }
                             if (!root.detail-loading && root.detail-kind != "film") : VerticalLayout {
+                                width: 100%;
                                 spacing: 20px;
 
                                 // Header: poster + meta + tombol
@@ -4389,13 +4272,21 @@ slint::slint! {
                                                         HorizontalLayout {
                                                             spacing: 8px;
                                                             alignment: center;
-                                                            Icon {
-                                                                source: @image-url("assets/icons/play.svg");
-                                                                tint: #FFFFFF;
-                                                                width: 13px;
-                                                                height: 13px;
+                                                            // Ikon dibungkus agar sejajar
+                                                            // vertikal dengan teks (tanpa
+                                                            // ini ikon melayang di atas teks).
+                                                            VerticalLayout {
+                                                                alignment: center;
+                                                                horizontal-stretch: 0;
+                                                                Icon {
+                                                                    source: @image-url("assets/icons/play.svg");
+                                                                    tint: #FFFFFF;
+                                                                    width: 14px;
+                                                                    height: 14px;
+                                                                }
                                                             }
                                                             Text {
+                                                                horizontal-stretch: 0;
                                                                 text: root.player-loading ? "Memuat video…" : "Mulai menonton";
                                                                 color: #FFFFFF;
                                                                 font-size: 13px;
@@ -4421,13 +4312,21 @@ slint::slint! {
                                                         HorizontalLayout {
                                                             spacing: 8px;
                                                             alignment: center;
-                                                            Icon {
-                                                                source: @image-url("assets/icons/play.svg");
-                                                                tint: #FFFFFF;
-                                                                width: 13px;
-                                                                height: 13px;
+                                                            // Ikon dibungkus agar sejajar
+                                                            // vertikal dengan teks (tanpa
+                                                            // ini ikon melayang di atas teks).
+                                                            VerticalLayout {
+                                                                alignment: center;
+                                                                horizontal-stretch: 0;
+                                                                Icon {
+                                                                    source: @image-url("assets/icons/play.svg");
+                                                                    tint: #FFFFFF;
+                                                                    width: 14px;
+                                                                    height: 14px;
+                                                                }
                                                             }
                                                             Text {
+                                                                horizontal-stretch: 0;
                                                                 text: "Trailer";
                                                                 color: #FFFFFF;
                                                                 font-size: 13px;
@@ -4453,13 +4352,21 @@ slint::slint! {
                                                         HorizontalLayout {
                                                             spacing: 8px;
                                                             alignment: center;
-                                                            Icon {
-                                                                source: @image-url("assets/icons/heart.svg");
-                                                                tint: root.selected-item.is_favorite ? #E11D48 : #E5E7EB;
-                                                                width: 13px;
-                                                                height: 13px;
+                                                            // Ikon dibungkus agar sejajar
+                                                            // vertikal dengan teks (tanpa
+                                                            // ini ikon melayang di atas teks).
+                                                            VerticalLayout {
+                                                                alignment: center;
+                                                                horizontal-stretch: 0;
+                                                                Icon {
+                                                                    source: @image-url("assets/icons/heart.svg");
+                                                                    tint: root.selected-item.is_favorite ? #E11D48 : #E5E7EB;
+                                                                    width: 14px;
+                                                                    height: 14px;
+                                                                }
                                                             }
                                                             Text {
+                                                                horizontal-stretch: 0;
                                                                 text: root.selected-item.is_favorite ? "Disimpan" : "Daftar Saya";
                                                                 color: #F3F4F6;
                                                                 font-size: 13px;
@@ -4484,13 +4391,18 @@ slint::slint! {
                                                     HorizontalLayout {
                                                         spacing: 8px;
                                                         alignment: center;
-                                                        Icon {
-                                                            source: @image-url("assets/icons/play.svg");
-                                                            tint: #FFFFFF;
-                                                            width: 13px;
-                                                            height: 13px;
+                                                        VerticalLayout {
+                                                            alignment: center;
+                                                            horizontal-stretch: 0;
+                                                            Icon {
+                                                                source: @image-url("assets/icons/play.svg");
+                                                                tint: #FFFFFF;
+                                                                width: 14px;
+                                                                height: 14px;
+                                                            }
                                                         }
                                                         Text {
+                                                            horizontal-stretch: 0;
                                                             text: root.detail-resume-text;
                                                             color: #FFFFFF;
                                                             font-size: 13px;
@@ -4506,10 +4418,12 @@ slint::slint! {
 
                                 // Konten + aside
                                 HorizontalLayout {
+                                    width: 100%;
                                     spacing: 24px;
 
                                     VerticalLayout {
                                         horizontal-stretch: 1;
+                                        min-width: 0px;
                                         spacing: 20px;
 
                                         // Sinopsis
@@ -4667,9 +4581,9 @@ slint::slint! {
                                         }
                                     }
 
-                                    // Aside 280px: Tag & genre
+                                    // Aside Tag & genre (240px di jendela sempit)
                                     VerticalLayout {
-                                        width: 280px;
+                                        width: parent.width < 900px ? 240px : 280px;
                                         spacing: 16px;
                                         Rectangle {
                                             border-radius: 12px;
@@ -4712,14 +4626,25 @@ slint::slint! {
 
                         // ===== HALAMAN TONTON (spec §5.1–§5.2) — 2 kolom =====
                         if (root.view == "watch") : VerticalLayout {
+                            // Lebar penuh viewport: tanpa ini lebar halaman
+                            // mengikuti lebar-preferred konten (~1060px)
+                            // sehingga di jendela lebar ada ruang mati di
+                            // kanan dan di 1024px kolom episode overflow
+                            // keluar layar.
+                            width: 100%;
                             spacing: 16px;
 
                             HorizontalLayout {
-                                spacing: 24px;
+                                width: 100%;
+                                spacing: 20px;
 
-                                // KOLOM KIRI: player + info + navigasi + subtitle
+                                // KOLOM KIRI: player + info + navigasi + subtitle.
+                                // Fleksibel mengisi sisa lebar (player ikut
+                                // membesar + meninggi 16:9); min-width 0 agar
+                                // bisa menyusut di jendela sempit.
                                 VerticalLayout {
                                     horizontal-stretch: 1;
+                                    min-width: 0px;
                                     spacing: 16px;
 
                                     // Player tertanam
@@ -5135,7 +5060,10 @@ slint::slint! {
                                         }
 
                                         Rectangle {
-                                            width: 360px;
+                                            // Fleksibel (dulu tetap 360px: ikut
+                                            // menyebabkan overflow di 1024px).
+                                            horizontal-stretch: 1;
+                                            min-width: 0px;
                                             border-radius: 12px;
                                             background: #161920;
                                             border-width: 1px;
@@ -5189,9 +5117,11 @@ slint::slint! {
                                     }
                                 }
 
-                                // KOLOM KANAN 390px: daftar episode (datar, spec §5.1)
+                                // KOLOM KANAN: daftar episode (datar, spec §5.1).
+                                // 320px di jendela lebar, 288px di sempit
+                                // (dulu 390px tetap: player kecil + ruang mati).
                                 VerticalLayout {
-                                    width: 390px;
+                                    width: parent.width < 900px ? 288px : 320px;
                                     spacing: 16px;
                                     Rectangle {
                                         border-radius: 12px;
@@ -5579,6 +5509,7 @@ fn item_from_json(v: &Value, favorites: &HashSet<i32>) -> Option<MediaItem> {
         .unwrap_or("")
         .to_string();
     let cover_url = cover_url_for(v);
+    let backdrop_url = backdrop_url_for(v);
     let maturity = v
         .get("maturity_rating")
         .and_then(|s| s.as_str())
@@ -5603,6 +5534,7 @@ fn item_from_json(v: &Value, favorites: &HashSet<i32>) -> Option<MediaItem> {
         accent_color: accent_for(&title),
         is_favorite: favorites.contains(&id),
         cover_url: cover_url.into(),
+        backdrop_url: backdrop_url.into(),
         episodes_count: if content_type == "film" && total_episodes == 0 {
             1
         } else {
@@ -6024,6 +5956,30 @@ fn spawn_genre_lists(ui_weak: slint::Weak<AppWindow>, state: Arc<Mutex<AppState>
 /// endpoint media API (terverifikasi live: 200 image/jpeg tanpa key).
 const COVER_BASE: &str = "https://api.nextplay.my.id/api/media/covers/";
 
+/// URL backdrop 16:9 lengkap dari item API. Respons list/detail film
+/// menyertakan `backdrop_url` berupa path relatif
+/// "/api/media/backdrops/<nama>.jpg" (terverifikasi live) dan
+/// `backdrop_local` ("backdrops/<nama>.jpg"); keduanya bisa kosong/null
+/// bila film tidak punya backdrop.
+fn backdrop_url_for(v: &Value) -> String {
+    if let Some(u) = v.get("backdrop_url").and_then(|s| s.as_str()) {
+        if u.starts_with("http://") || u.starts_with("https://") {
+            return u.to_string();
+        }
+        if u.starts_with('/') {
+            return format!("https://api.nextplay.my.id{u}");
+        }
+    }
+    if let Some(local) = v.get("backdrop_local").and_then(|s| s.as_str()) {
+        if let Some(name) = local.rsplit('/').next() {
+            if !name.is_empty() {
+                return format!("https://api.nextplay.my.id/api/media/backdrops/{name}");
+            }
+        }
+    }
+    String::new()
+}
+
 fn cover_url_for(v: &Value) -> String {
     if let Some(u) = v.get("cover_url").and_then(|s| s.as_str()) {
         if !u.is_empty() {
@@ -6049,7 +6005,12 @@ fn decode_cover_rgb(
 ) -> Option<(Vec<u8>, u32, u32)> {
     let bytes = client.get(url).send().ok()?.bytes().ok()?;
     let img = image::load_from_memory(&bytes).ok()?;
-    let thumb = img.thumbnail(256, 512);
+    // Backdrop hero butuh resolusi lebih besar daripada cover kartu.
+    let thumb = if url.contains("/backdrops/") {
+        img.thumbnail(1280, 720)
+    } else {
+        img.thumbnail(256, 512)
+    };
     let rgb = thumb.to_rgb8();
     let (w, h) = rgb.dimensions();
     Some((rgb.into_raw(), w, h))
@@ -6240,7 +6201,12 @@ fn apply_cover_rgb(
         } else {
             sync_covers(ui, &st.shown_items.clone());
         }
-        if ui.get_selected_item().id == item_id {
+    }
+    // Item terpilih: cover poster vs backdrop hero dibedakan dari URL.
+    if ui.get_selected_item().id == item_id {
+        if ui.get_selected_item().backdrop_url.as_str() == url {
+            ui.set_selected_backdrop(image.clone());
+        } else if ui.get_selected_item().cover_url.as_str() == url {
             ui.set_selected_cover(image.clone());
         }
     }
@@ -9088,13 +9054,24 @@ fn open_detail(
     });
     ui.set_selected_item(item.clone());
     ui.set_selected_cover(cover);
+    // Backdrop hero film: dari cache bila sudah pernah diunduh, selain
+    // itu antrekan unduhan (hero memakai fallback cover sampai tiba).
+    let backdrop = COVER_CACHE.with(|c| {
+        c.borrow_mut()
+            .get(item.backdrop_url.as_str())
+            .unwrap_or_default()
+    });
+    ui.set_selected_backdrop(backdrop);
+    if item.category == "Movie" && !item.backdrop_url.is_empty() {
+        let mut st = state.lock().unwrap();
+        enqueue_cover_url(&cover_queue, &mut st, item.id, item.backdrop_url.as_str());
+    }
     ui.set_active_episode(1);
     ui.set_selected_can_play_in_app(false);
     ui.set_show_player(false);
     ui.set_watch_locked(false);
     ui.set_detail_resume_text("".into());
     ui.set_film_hero_locked(false);
-    ui.set_rec_offset(0);
     ui.set_synopsis_expanded(false);
     ui.set_show_notifications(false);
     ui.set_show_settings(false);
@@ -9175,7 +9152,23 @@ fn spawn_detail(
                         {
                             *shown = fresh.clone();
                         }
+                        let fresh_backdrop = fresh.backdrop_url.to_string();
                         ui.set_selected_item(fresh);
+                        if item.category == "Movie" && !fresh_backdrop.is_empty() {
+                            let cached = COVER_CACHE.with(|c| {
+                                c.borrow_mut().get(&fresh_backdrop).unwrap_or_default()
+                            });
+                            if cached.size().width > 0 {
+                                ui.set_selected_backdrop(cached);
+                            } else {
+                                enqueue_cover_url(
+                                    &cover_queue,
+                                    &mut st,
+                                    item_id,
+                                    &fresh_backdrop,
+                                );
+                            }
+                        }
                     }
                     let genres = string_list(d, "genres");
                     let tags = string_list(d, "tags");
@@ -11050,6 +11043,24 @@ mod tests {
             assert!(!plain.is_empty());
             assert_ne!(plain, EMBEDDED_API_KEY_OBF.to_vec());
         }
+    }
+
+    #[test]
+    fn backdrop_url_resolves_relative_local_and_missing() {
+        let rel = serde_json::json!({"backdrop_url": "/api/media/backdrops/x-abc.jpg"});
+        assert_eq!(
+            backdrop_url_for(&rel),
+            "https://api.nextplay.my.id/api/media/backdrops/x-abc.jpg"
+        );
+        let local = serde_json::json!({"backdrop_local": "backdrops/y-def.jpg"});
+        assert_eq!(
+            backdrop_url_for(&local),
+            "https://api.nextplay.my.id/api/media/backdrops/y-def.jpg"
+        );
+        let abs = serde_json::json!({"backdrop_url": "https://cdn.example/b.jpg"});
+        assert_eq!(backdrop_url_for(&abs), "https://cdn.example/b.jpg");
+        let none = serde_json::json!({"backdrop_url": null, "backdrop_local": null});
+        assert_eq!(backdrop_url_for(&none), "");
     }
 
     #[test]
