@@ -6596,6 +6596,10 @@ struct EpisodeAccess {
     number: i32,
     title: String,
     locked: bool,
+    /// True bila stream hanya teaser tamu film (`is_teaser_preview` API,
+    /// manifest HLS dipotong 10 menit). Pengguna login tidak boleh
+    /// menerima stream ini — harus stream penuh via Bearer.
+    teaser: bool,
     stream: Option<String>,
     subtitles: Vec<String>,
 }
@@ -6647,6 +6651,10 @@ fn fetch_episode_access(
                 .get("is_locked")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            let teaser = e
+                .get("is_teaser_preview")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             let title = e
                 .get("title")
                 .and_then(|v| v.as_str())
@@ -6672,6 +6680,7 @@ fn fetch_episode_access(
                 number: n,
                 title,
                 locked,
+                teaser,
                 stream: url,
                 subtitles,
             })
@@ -6750,18 +6759,52 @@ fn ensure_fresh_token(
 /// login / sebelum token di-refresh, jadi status "terkunci"-nya basi.
 /// Semua kasus lain (entri Bearer, episode memang terbuka, tanpa sesi)
 /// boleh memakai cache segar.
-fn cache_usable(with_bearer: bool, session_present: bool, episode_locked: bool) -> bool {
+fn cache_usable(
+    with_bearer: bool,
+    session_present: bool,
+    episode_locked: bool,
+    episode_teaser: bool,
+) -> bool {
+    // Teaser film tidak pernah boleh dipakai ulang bila ada sesi login,
+    // dari mana pun entri itu berasal: pengguna login berhak atas stream
+    // penuh, dan entri teaser berarti akses diambil sebagai tamu (atau
+    // Bearer tidak dikenali server saat itu).
+    if session_present && episode_teaser {
+        return false;
+    }
     !(episode_locked && session_present && !with_bearer)
 }
 
-/// Ambil daftar akses episode: coba kunci sistem dulu; bila episode yang
-/// diminta tetap terkunci dan ada sesi login, ulangi dengan Bearer
-/// pengguna (refresh dulu bila kedaluwarsa). Bila Bearer ditolak 401
-/// padahal belum kedaluwarsa (token dicabut/dirotasi), paksa refresh
-/// sekali lalu ulangi. Tanpa sesi, kembalikan hasil kunci sistem apa
-/// adanya. Mengembalikan (daftar, diambil_dengan_bearer). Setiap langkah
-/// dicatat ke nextplay-login-debug.log (tanpa nilai token) agar kegagalan
-/// ep 4 bisa didiagnosis dari log.
+/// Apakah episode punya akses PENUH: stream ada, tidak terkunci, dan
+/// bukan teaser tamu. Inilah syarat pengguna login boleh memutar.
+fn episode_full_access(ep: Option<&EpisodeAccess>) -> bool {
+    ep.map(|e| !e.locked && !e.teaser && e.stream.is_some())
+        .unwrap_or(false)
+}
+
+fn episode_is_teaser(list: &[EpisodeAccess], episode: i32) -> bool {
+    list.iter()
+        .find(|e| e.number == episode)
+        .map(|e| e.teaser)
+        .unwrap_or(false)
+}
+
+/// Ambil daftar akses episode.
+///
+/// Bila ada sesi login, Bearer dipakai PERTAMA (refresh dulu bila
+/// kedaluwarsa) — bukan tamu dulu. Alasannya bug teaser film
+/// 2026-12-11: untuk film, respons tamu berisi stream_url teaser
+/// (`is_teaser_preview: true`, `is_locked: false`), jadi jalur lama
+/// "tamu dulu, Bearer hanya bila tidak ada stream" tidak pernah
+/// mencoba Bearer dan pengguna login memutar teaser 10 menit.
+/// Bila Bearer ditolak 401 ATAU server tetap memberi teaser (token
+/// tidak dikenali `get_optional_user` sehingga diperlakukan sebagai
+/// tamu tanpa 401), paksa refresh sekali lalu ulangi. Film yang
+/// setelah itu masih teaser adalah error — jangan diam-diam memutar
+/// teaser untuk pengguna login. Tanpa sesi (atau sesi mati saat
+/// refresh dan sudah dihapus), ambil daftar tamu apa adanya.
+/// Mengembalikan (daftar, diambil_dengan_bearer). Setiap langkah
+/// dicatat ke nextplay-login-debug.log (tanpa nilai token).
 fn resolve_episode_access(
     state: &Arc<Mutex<AppState>>,
     ui_weak: &slint::Weak<AppWindow>,
@@ -6770,70 +6813,85 @@ fn resolve_episode_access(
     item: &MediaItem,
     episode: i32,
 ) -> Result<(Vec<EpisodeAccess>, bool), String> {
-    let list = fetch_episode_access(client, key, None, item)?;
-    let has_url = list
-        .iter()
-        .find(|e| e.number == episode)
-        .and_then(|e| e.stream.clone())
-        .is_some();
-    if has_url {
-        return Ok((list, false));
-    }
-    let token = match ensure_fresh_token(state, ui_weak) {
-        Some(t) => t,
-        None => {
-            auth::log_auth_event(&format!(
-                "akses episode {episode} ({slug}): tanpa sesi / refresh gagal — kembalikan daftar tamu (terkunci)",
-                slug = item.slug
-            ));
-            return Ok((list, false));
-        }
-    };
-    match fetch_episode_access(client, key, Some(&token), item) {
-        Ok(list2) => {
-            let opened = list2
-                .iter()
-                .find(|e| e.number == episode)
-                .and_then(|e| e.stream.clone())
-                .is_some();
-            auth::log_auth_event(&format!(
-                "akses episode {episode} ({slug}): Bearer {hasil}",
-                slug = item.slug,
-                hasil = if opened {
-                    "membuka episode"
-                } else {
-                    "tetap terkunci (server menolak Bearer / akun tidak berhak)"
-                }
-            ));
-            Ok((list2, true))
-        }
-        Err(e) if e.contains("401") => {
-            auth::log_auth_event(&format!(
-                "akses episode {episode} ({slug}): Bearer ditolak 401 — coba refresh paksa + ulangi sekali",
-                slug = item.slug
-            ));
-            match force_refresh_token(state, ui_weak) {
-                Some(t2) => match fetch_episode_access(client, key, Some(&t2), item) {
-                    Ok(list3) => {
-                        let opened = list3
-                            .iter()
-                            .find(|e| e.number == episode)
-                            .and_then(|e| e.stream.clone())
-                            .is_some();
+    if state.lock().unwrap().session.is_some() {
+        if let Some(token) = ensure_fresh_token(state, ui_weak) {
+            // Satu percobaan Bearer + (bila perlu) refresh paksa + ulangi.
+            let mut attempt_token = token;
+            for attempt in 0..2 {
+                match fetch_episode_access(client, key, Some(&attempt_token), item) {
+                    Ok(list) => {
+                        let ep = list.iter().find(|e| e.number == episode);
+                        if episode_full_access(ep) {
+                            auth::log_auth_event(&format!(
+                                "akses episode {episode} ({slug}): Bearer membuka akses penuh",
+                                slug = item.slug
+                            ));
+                            return Ok((list, true));
+                        }
+                        if episode_is_teaser(&list, episode) {
+                            if attempt == 0 {
+                                auth::log_auth_event(&format!(
+                                    "akses episode {episode} ({slug}): Bearer tetap diberi teaser — coba refresh paksa + ulangi sekali",
+                                    slug = item.slug
+                                ));
+                                match force_refresh_token(state, ui_weak) {
+                                    Some(t2) => {
+                                        attempt_token = t2;
+                                        continue;
+                                    }
+                                    None => {
+                                        return Err(
+                                            "sesi login berakhir — silakan login lagi dengan Google."
+                                                .to_string(),
+                                        );
+                                    }
+                                }
+                            }
+                            auth::log_auth_event(&format!(
+                                "akses episode {episode} ({slug}): Bearer tetap teaser setelah refresh — tolak memutar teaser untuk pengguna login",
+                                slug = item.slug
+                            ));
+                            return Err(
+                                "sesi login belum membuka film penuh — coba keluar lalu login lagi."
+                                    .to_string(),
+                            );
+                        }
+                        // Terkunci / tanpa stream dan bukan teaser: server
+                        // memang menolak akun ini; kembalikan apa adanya
+                        // agar panel kunci yang benar yang tampil.
                         auth::log_auth_event(&format!(
-                            "akses episode {episode} ({slug}): ulangi setelah refresh paksa {hasil}",
-                            slug = item.slug,
-                            hasil = if opened { "membuka episode" } else { "tetap terkunci" }
+                            "akses episode {episode} ({slug}): Bearer tetap terkunci (server menolak Bearer / akun tidak berhak)",
+                            slug = item.slug
                         ));
-                        Ok((list3, true))
+                        return Ok((list, true));
                     }
-                    Err(e2) => Err(e2),
-                },
-                None => Err(e),
+                    Err(e) if e.contains("401") && attempt == 0 => {
+                        auth::log_auth_event(&format!(
+                            "akses episode {episode} ({slug}): Bearer ditolak 401 — coba refresh paksa + ulangi sekali",
+                            slug = item.slug
+                        ));
+                        match force_refresh_token(state, ui_weak) {
+                            Some(t2) => {
+                                attempt_token = t2;
+                                continue;
+                            }
+                            None => return Err(e),
+                        }
+                    }
+                    Err(e) => return Err(e),
+                }
             }
+            unreachable!("loop Bearer selalu return dalam 2 percobaan");
         }
-        Err(e) => Err(e),
+        // ensure_fresh_token None: refresh gagal dan sesi sudah dihapus
+        // (drop_dead_session) — pengguna kini tamu, lanjut ke daftar tamu.
+        auth::log_auth_event(&format!(
+            "akses episode {episode} ({slug}): sesi mati saat refresh — kembalikan daftar tamu",
+            slug = item.slug
+        ));
     }
+    let list = fetch_episode_access(client, key, None, item)?;
+    Ok((list, false))
 }
 
 /// Ambil (atau pakai cache) akses episode lalu perbarui label tombol Putar
@@ -6850,10 +6908,11 @@ fn spawn_episode_access(
             if at.elapsed() < Duration::from_secs(600) {
                 let ep = list.iter().find(|e| e.number == episode);
                 let locked = ep.map(|e| e.locked).unwrap_or(false);
-                // Entri tamu untuk episode terkunci tidak boleh dipakai
-                // bila kini ada sesi login (status basi) — lanjut ke
-                // resolve agar Bearer/refresh dicoba.
-                if cache_usable(*with_bearer, st.session.is_some(), locked) {
+                let teaser = ep.map(|e| e.teaser).unwrap_or(false);
+                // Entri tamu untuk episode terkunci / teaser film tidak
+                // boleh dipakai bila kini ada sesi login (status basi) —
+                // lanjut ke resolve agar Bearer/refresh dicoba.
+                if cache_usable(*with_bearer, st.session.is_some(), locked, teaser) {
                     let can_play = ep.and_then(|e| e.stream.clone()).is_some();
                     if let Some(ui) = ui_weak.upgrade() {
                         ui.set_selected_can_play_in_app(can_play);
@@ -7026,7 +7085,7 @@ fn spawn_play(
                         return None;
                     }
                     let ep = list.iter().find(|e| e.number == episode)?;
-                    if !cache_usable(*with_bearer, st.session.is_some(), ep.locked) {
+                    if !cache_usable(*with_bearer, st.session.is_some(), ep.locked, ep.teaser) {
                         return None;
                     }
                     Some((ep.stream.clone(), ep.subtitles.first().cloned()))
@@ -7076,8 +7135,13 @@ fn spawn_play(
                         .find(|x| x.id == item_id)
                         .map(|m| m.category == "Movie")
                         .unwrap_or(false);
-                    let banner = if is_film {
-                        "Film ini khusus member — login dengan Google di sidebar untuk memutar di aplikasi."
+                    let logged_in = state.lock().unwrap().session.is_some();
+                    let banner = if is_film && logged_in {
+                        "Film ini belum bisa diputar penuh untuk akun ini — coba keluar lalu login lagi."
+                    } else if is_film {
+                        "Login dengan Google di sidebar untuk menonton film ini gratis sampai selesai."
+                    } else if logged_in {
+                        "Episode ini belum bisa diputar untuk akun ini — coba keluar lalu login lagi."
                     } else {
                         "Episode ini terkunci — login dengan Google di sidebar untuk memutar di aplikasi."
                     };
@@ -7107,10 +7171,22 @@ fn spawn_play(
                 state.lock().unwrap().playing = None;
                 hide_player_ui(&ui_weak);
                 if watch_mode {
+                    let is_film = state
+                        .lock()
+                        .unwrap()
+                        .all_items
+                        .iter()
+                        .find(|x| x.id == item_id)
+                        .map(|m| m.category == "Movie")
+                        .unwrap_or(false);
                     let ui_weak2 = ui_weak.clone();
                     let _ = slint::invoke_from_event_loop(move || {
                         if let Some(ui) = ui_weak2.upgrade() {
-                            ui.set_watch_locked(true);
+                            if is_film {
+                                ui.set_film_hero_locked(true);
+                            } else {
+                                ui.set_watch_locked(true);
+                            }
                             ui.set_status_banner(
                                 format!("Gagal memeriksa akses ({err}) — coba lagi atau buka di browser.")
                                     .into(),
@@ -7470,6 +7546,42 @@ fn spawn_login(
                         ui.set_status_banner(
                             format!("Login berhasil sebagai {email} — episode 4+ dan film kini bisa diputar di aplikasi.").into(),
                         );
+                        // Film yang sedang diputar sebagai teaser tamu
+                        // harus langsung diganti stream penuh dari posisi
+                        // yang sama — cache akses sudah dibersihkan di
+                        // atas, jadi request_play mengambil Bearer.
+                        let playing_film = {
+                            let st = state_for_detail.lock().unwrap();
+                            st.playing.and_then(|(pid, pep)| {
+                                let is_film = st
+                                    .all_items
+                                    .iter()
+                                    .find(|x| x.id == pid)
+                                    .map(|m| m.category == "Movie")
+                                    .unwrap_or(false);
+                                if is_film {
+                                    let pos = st
+                                        .player
+                                        .as_ref()
+                                        .map(|pl| *pl.position.lock().unwrap())
+                                        .unwrap_or(0.0);
+                                    Some((pid, pep, pos))
+                                } else {
+                                    None
+                                }
+                            })
+                        };
+                        if let Some((pid, pep, pos)) = playing_film {
+                            request_play(
+                                &ui_weak_for_detail,
+                                &state_for_detail,
+                                pid,
+                                pep,
+                                pos,
+                                true,
+                            );
+                            return;
+                        }
                         // Bila halaman tonton sedang terbuka (mis. panel
                         // kunci ep 4), muat ulang halaman itu agar Bearer
                         // baru langsung dipakai — pengguna tidak perlu
@@ -7539,7 +7651,12 @@ fn try_refresh_session(
         }
         Err(_) => {
             auth::delete_session();
-            state.lock().unwrap().session = None;
+            {
+                let mut st = state.lock().unwrap();
+                st.session = None;
+                // URL stream Bearer tidak boleh bertahan setelah sesi mati.
+                st.episode_access.clear();
+            }
             let _ = slint::invoke_from_event_loop(move || {
                 if let Some(ui) = ui_weak.upgrade() {
                     ui.set_auth_email("".into());
@@ -9233,9 +9350,11 @@ fn spawn_watch(
         let client = api_client();
         let favorites = state.lock().unwrap().favorites.clone();
         let detail = fetch_detail_json(&client, &key, &item).ok();
-        let (list, with_bearer) =
-            resolve_episode_access(&state, &ui_weak, &client, &key, &item, episode)
-                .unwrap_or_default();
+        let (list, with_bearer, resolve_error) =
+            match resolve_episode_access(&state, &ui_weak, &client, &key, &item, episode) {
+                Ok((list, with_bearer)) => (list, with_bearer, None),
+                Err(e) => (Vec::new(), false, Some(e)),
+            };
         state
             .lock()
             .unwrap()
@@ -9322,12 +9441,31 @@ fn spawn_watch(
                         request_play(&ui_weak, &state, item_id, episode, start, true);
                     }
                     None => {
-                        ui.set_watch_locked(true);
                         ui.set_show_player(false);
-                        ui.set_status_banner(
-                            "Episode ini terkunci — login dengan Google di sidebar untuk memutar di aplikasi."
+                        if let Some(err) = &resolve_error {
+                            // Error akses (mis. sesi login tetap diberi
+                            // teaser): tampilkan errornya, bukan panel
+                            // kunci "login" untuk pengguna yang sudah login.
+                            ui.set_status_banner(
+                                format!("Gagal memeriksa akses ({err}) — coba lagi atau buka di browser.")
+                                    .into(),
+                            );
+                        } else {
+                            ui.set_watch_locked(true);
+                            let logged_in = st.session.is_some();
+                            ui.set_status_banner(
+                                if item.category == "Movie" && logged_in {
+                                    "Film ini belum bisa diputar penuh untuk akun ini — coba keluar lalu login lagi."
+                                } else if item.category == "Movie" {
+                                    "Login dengan Google di sidebar untuk menonton film ini gratis sampai selesai."
+                                } else if logged_in {
+                                    "Episode ini belum bisa diputar untuk akun ini — coba keluar lalu login lagi."
+                                } else {
+                                    "Episode ini terkunci — login dengan Google di sidebar untuk memutar di aplikasi."
+                                }
                                 .into(),
-                        );
+                            );
+                        }
                     }
                 }
             }
@@ -9420,12 +9558,10 @@ fn switch_watch_episode(
             // tidak pernah mencoba Bearer/refresh. Bila ada sesi login
             // dan entri ini tamu, abaikan cache dan ambil ulang lewat
             // spawn_watch (resolve -> refresh bila perlu -> Bearer).
-            let locked = list
-                .iter()
-                .find(|e| e.number == episode)
-                .map(|e| e.locked)
-                .unwrap_or(false);
-            if !cache_usable(*with_bearer, st.session.is_some(), locked) {
+            let ep_cached = list.iter().find(|e| e.number == episode);
+            let locked = ep_cached.map(|e| e.locked).unwrap_or(false);
+            let teaser = ep_cached.map(|e| e.teaser).unwrap_or(false);
+            if !cache_usable(*with_bearer, st.session.is_some(), locked, teaser) {
                 return None;
             }
             Some(list.clone())
@@ -9761,6 +9897,22 @@ fn spawn_autoplay_countdown(
 ) {
     std::thread::spawn(move || {
         let next = episode + 1;
+        // Film (1 episode) dan episode terakhir serial tidak punya
+        // episode berikutnya: selesai begitu saja, TANPA banner
+        // "Episode berikutnya terkunci" (bug screenshot 2026-12-11:
+        // teaser film berakhir di 10:05 lalu banner itu muncul).
+        let has_next = {
+            let st = state.lock().unwrap();
+            st.all_items
+                .iter()
+                .find(|x| x.id == item_id)
+                .map(|m| m.category != "Movie" && next <= m.episodes_count)
+                .unwrap_or(false)
+        };
+        if !has_next {
+            state.lock().unwrap().autoplay_countdown_active = false;
+            return;
+        }
         // Apakah episode berikutnya bisa diputar (cache dulu, lalu API)?
         // Cache tamu yang mengatakan episode berikutnya terkunci tidak
         // boleh dipakai bila ada sesi login (lihat `cache_usable`) —
@@ -9772,7 +9924,7 @@ fn spawn_autoplay_countdown(
                     return None;
                 }
                 let ep = list.iter().find(|e| e.number == next)?;
-                if !cache_usable(*with_bearer, st.session.is_some(), ep.locked) {
+                if !cache_usable(*with_bearer, st.session.is_some(), ep.locked, ep.teaser) {
                     return None;
                 }
                 ep.stream.clone().is_some().then_some(true)
@@ -9815,11 +9967,17 @@ fn spawn_autoplay_countdown(
         };
         if !playable {
             state.lock().unwrap().autoplay_countdown_active = false;
+            let logged_in = state.lock().unwrap().session.is_some();
             let ui_weak2 = ui_weak.clone();
             let _ = slint::invoke_from_event_loop(move || {
                 if let Some(ui) = ui_weak2.upgrade() {
                     ui.set_status_banner(
-                        "Episode berikutnya terkunci — login untuk melanjutkan.".into(),
+                        if logged_in {
+                            "Episode berikutnya belum bisa diputar untuk akun ini."
+                        } else {
+                            "Episode berikutnya terkunci — login untuk melanjutkan."
+                        }
+                        .into(),
                     );
                 }
             });
@@ -10911,12 +11069,49 @@ mod tests {
     fn stale_guest_cache_is_not_usable_for_locked_episode_when_logged_in() {
         // Akar bug ep 4 (2026-12-06): ganti episode di halaman tonton
         // memakai cache tamu dan tidak pernah mencoba Bearer/refresh.
-        // (with_bearer, session, locked) -> boleh pakai cache?
-        assert!(!cache_usable(false, true, true)); // tamu + login + terkunci -> ambil ulang
-        assert!(cache_usable(true, true, true)); // Bearer -> pakai cache
-        assert!(cache_usable(false, true, false)); // episode terbuka -> pakai cache
-        assert!(cache_usable(false, false, true)); // tanpa sesi -> tidak ada Bearer untuk dicoba
-        assert!(cache_usable(true, false, true)); // Bearer tanpa sesi (tidak terjadi) -> pakai
+        // (with_bearer, session, locked, teaser) -> boleh pakai cache?
+        assert!(!cache_usable(false, true, true, false)); // tamu + login + terkunci -> ambil ulang
+        assert!(cache_usable(true, true, true, false)); // Bearer -> pakai cache
+        assert!(cache_usable(false, true, false, false)); // episode terbuka -> pakai cache
+        assert!(cache_usable(false, false, true, false)); // tanpa sesi -> tidak ada Bearer untuk dicoba
+        assert!(cache_usable(true, false, true, false)); // Bearer tanpa sesi (tidak terjadi) -> pakai
+    }
+
+    #[test]
+    fn teaser_cache_is_never_usable_when_logged_in() {
+        // Akar bug teaser film (2026-12-11): respons tamu film berisi
+        // stream_url teaser dengan is_locked=false, jadi cache tamu
+        // terlihat "terbuka" dan Bearer tidak pernah dicoba.
+        assert!(!cache_usable(false, true, false, true)); // tamu + login + teaser -> ambil ulang
+        assert!(!cache_usable(true, true, false, true)); // teaser dari Bearer pun ditolak saat login
+        assert!(cache_usable(false, false, false, true)); // tamu memang dapat teaser
+    }
+
+    #[test]
+    fn teaser_is_not_full_access() {
+        let teaser = EpisodeAccess {
+            number: 1,
+            title: "Greenland".into(),
+            locked: false,
+            teaser: true,
+            stream: Some("https://example.invalid/teaser".into()),
+            subtitles: Vec::new(),
+        };
+        assert!(!episode_full_access(Some(&teaser)));
+        let full = EpisodeAccess {
+            teaser: false,
+            ..teaser.clone()
+        };
+        assert!(episode_full_access(Some(&full)));
+        let locked = EpisodeAccess {
+            locked: true,
+            stream: None,
+            ..full.clone()
+        };
+        assert!(!episode_full_access(Some(&locked)));
+        assert!(!episode_full_access(None));
+        assert!(episode_is_teaser(std::slice::from_ref(&teaser), 1));
+        assert!(!episode_is_teaser(std::slice::from_ref(&full), 1));
     }
 
     #[test]
